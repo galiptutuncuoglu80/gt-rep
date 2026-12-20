@@ -11,3 +11,4 @@ signals/
 .DS_Store
 .idea/
 .vscode/
+*$py.class
