@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import sys
 import types
 import unittest
@@ -76,12 +77,14 @@ class FakeWsdDevice:
              '</s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">No route can be determined</s:Text>'
              '</s:Reason></s:Fault></s:Body></s:Envelope>')
 
-    def __init__(self, serial="E174M500123", xaddrs_in_probe=True, refuse=(), refusal="http", answer=True):
+    def __init__(self, serial="E174M500123", xaddrs_in_probe=True, refuse=(), refusal="http", answer=True,
+                 path="/wsd/device"):
         self.serial = serial
         self.xaddrs_in_probe = xaddrs_in_probe
         self.refuse = refuse  # which wsa:To targets the metadata endpoint refuses: "endpoint" id and/or "url"
         self.refusal = refusal  # how: "http" (HTTP 400) or "fault" (SOAP Fault sent with HTTP 200)
-        self.answer = answer
+        self.answer = answer  # False: silent on udp (e.g. multicast discovery off), metadata still served
+        self.path = path  # where the metadata service is; other paths answer 404
         self.udp_messages = []
         self.http_requests = []
 
@@ -89,7 +92,7 @@ class FakeWsdDevice:
         loop = asyncio.get_running_loop()
         self.http = await asyncio.start_server(self._http, "127.0.0.1", 0)
         self.http_port = self.http.sockets[0].getsockname()[1]
-        self.xaddr = "http://127.0.0.1:%d/wsd/device" % self.http_port
+        self.xaddr = "http://127.0.0.1:%d%s" % (self.http_port, self.path)
         device = self
 
         class Udp(asyncio.DatagramProtocol):
@@ -103,7 +106,7 @@ class FakeWsdDevice:
                     return
                 mid = re.search(r"<wsa:MessageID>(.*?)</wsa:MessageID>", text).group(1)
                 if "/discovery/Probe<" in text:
-                    xaddrs = (device.xaddr + " http://[fe80::1]:%d/wsd/device" % device.http_port
+                    xaddrs = (device.xaddr + " http://[fe80::1]:%d%s" % (device.http_port, device.path)
                               if device.xaddrs_in_probe else None)
                     reply = device._match("ProbeMatches", "ProbeMatch", mid, xaddrs)
                 elif "/discovery/Resolve<" in text:
@@ -159,7 +162,9 @@ class FakeWsdDevice:
         body = (await reader.readexactly(length)).decode("utf-8")
         self.http_requests.append((head.decode("latin-1"), body))
         to = re.search(r"<wsa:To>(.*?)</wsa:To>", body).group(1)
-        if ("url" if to == self.xaddr else "endpoint") in self.refuse:
+        if head.split(b" ")[1].decode("ascii") != self.path:
+            status, payload = "404 Not Found", b""
+        elif ("url" if to == self.xaddr else "endpoint") in self.refuse:
             if self.refusal == "fault":
                 status, payload = "200 OK", self.FAULT.encode("utf-8")
             else:
@@ -298,6 +303,91 @@ M320F_SITE = {
 }
 
 
+# A Canon D1600-like web UI: printer-more-info points at /airprint.html (toner levels), the root
+# page refreshes to the Remote UI login form, which the explorer reads but never sends.
+CANON_SITE = {
+    "/airprint.html": ('<html><head><title>AirPrint</title></head><body><h1>Canon D1600 Series</h1>'
+                       '<p>Canon CRG121 Black Toner: 50%</p><a href="/">Remote UI</a></body></html>'),
+    "/": '<html><head><meta http-equiv="refresh" content="0; URL=/login.html"></head></html>',
+    "/login.html": ('<html><head><title>Remote UI: Login: D1600 Series</title><script src="/js/login.js"></script>'
+                    '</head><body><p>Device Name: DET3PRINT</p><p>Product Name: D1600 Series</p>'
+                    '<form action="/checkLogin.cgi" method="post"><input type="radio" name="i0012" value="1">'
+                    'System Manager Mode <input type="radio" name="i0012" value="2">General User Mode '
+                    '<input type="submit" value="Log In"></form></body></html>'),
+    "/js/login.js": 'function chk(){ document.forms[0].submit(); } var next = "/portal_top.html";',
+}
+
+
+class FakeSlpAgent:
+    """An SLPv2 service agent on 127.0.0.1 (udp) that answers SrvTypeRqst and AttrRqst."""
+
+    TYPES = "service:printer,service:x-cpca"
+    ATTRS = {"service:printer": "(printer-name=D1600 Series),(printer-make-and-model=Canon D1600 Series),"
+                                "(x-serial-number=2PB012345)",
+             "service:x-cpca": "(x-device-name=DET3PRINT),(x-mac-address=50:03:CF:BC:E1:0D)"}
+
+    def __init__(self, mode="ok"):
+        self.mode = mode  # ok | scope (serves scope CANON only) | silent | v1 (an SLPv1 agent)
+        self.requests = []
+
+    async def __aenter__(self):
+        loop = asyncio.get_running_loop()
+        agent = self
+
+        class Udp(asyncio.DatagramProtocol):
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def datagram_received(self, data, addr):
+                agent.requests.append(data)
+                reply = agent._reply(data)
+                if reply:
+                    self.transport.sendto(reply, addr)
+
+        self.udp, _ = await loop.create_datagram_endpoint(Udp, local_addr=("127.0.0.1", 0))
+        self.port = self.udp.get_extra_info("sockname")[1]
+        return self
+
+    async def __aexit__(self, *exc):
+        self.udp.close()
+
+    @staticmethod
+    def parse(data):
+        """(function, xid, [strings of the body]) of a request; asserts the header is well formed."""
+        assert data[0] == 2 and int.from_bytes(data[2:5], "big") == len(data), data
+        assert data[5:10] == b"\x00" * 5, data  # no flags, no extensions
+        lang_len = int.from_bytes(data[12:14], "big")
+        assert data[14:14 + lang_len] == b"en"
+        body, strings = data[14 + lang_len:], []
+        while body:
+            size = int.from_bytes(body[:2], "big")
+            if size == 0xFFFF:  # naming authority: all
+                strings.append(None)
+                body = body[2:]
+            else:
+                strings.append(body[2:2 + size].decode())
+                body = body[2 + size:]
+        return data[1], int.from_bytes(data[10:12], "big"), strings
+
+    def _reply(self, data):
+        if self.mode == "silent":
+            return None
+        if self.mode == "v1":
+            return b"\x01" + data[1:]
+        function, xid, strings = self.parse(data)
+        if function == 9:
+            reply_function, scope, text = 10, strings[2], self.TYPES
+        elif function == 6:
+            reply_function, scope, text = 7, strings[2], self.ATTRS.get(strings[1], "")
+        else:
+            return None
+        error = 0 if scope.upper() == ("CANON" if self.mode == "scope" else "DEFAULT") else 4
+        text = "" if error else text
+        payload = struct.pack(">HH", error, len(text)) + text.encode() + (b"\x00" if reply_function == 7 else b"")
+        return (bytes([2, reply_function]) + (16 + len(payload)).to_bytes(3, "big") + b"\x00" * 5 +
+                xid.to_bytes(2, "big") + b"\x00\x02en" + payload)
+
+
 class ScriptedTransport:
     """Answers exchange() from a table {(port, tls, path): raw response or exception}; records requests."""
 
@@ -414,9 +504,17 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         # DiscoveryMain builds a JavaTransport; swap in the socket one.
         self._orig = printer_by_ipp.JavaTransport
         printer_by_ipp.JavaTransport = lambda *a: SocketTransport()
+        # eSCL and SLP answer "nothing there" unless a test says otherwise; calls are recorded
+        self._orig_sources = (printer_by_ipp.escl_info, printer_by_ipp.slp_info)
+        self.escl_answer, self.slp_answer, self.escl_calls, self.slp_calls = None, None, [], []
+        printer_by_ipp.escl_info = lambda ip, t: (self.escl_calls.append(ip), self.escl_answer or {
+            "serial": "", "note": "no eSCL scanner capabilities (http:80 HTTP 404)"})[1]
+        printer_by_ipp.slp_info = lambda ip, t: (self.slp_calls.append(ip), self.slp_answer or {
+            "types": [], "attrs": [], "serial": "", "note": "no SLP answer on udp/427"})[1]
 
     def tearDown(self):
         printer_by_ipp.JavaTransport = self._orig
+        printer_by_ipp.escl_info, printer_by_ipp.slp_info = self._orig_sources
         for k, v in self._saved.items():
             if v is None:
                 sys.modules.pop(k, None)
@@ -476,12 +574,13 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
 
     async def _run_with_wsd_device(self, record, params, device):
         # DiscoveryMain blocks, so it runs in a thread while the fake device answers.
-        orig = printer_by_ipp.wsd_info
-        printer_by_ipp.wsd_info = lambda ip, transport: orig(ip, transport, device.udp_port)
+        orig, orig_direct = printer_by_ipp.wsd_info, printer_by_ipp.WSD_DIRECT_ADDRESSES
+        printer_by_ipp.wsd_info = lambda ip, transport, **kw: orig(ip, transport, device.udp_port, **kw)
+        printer_by_ipp.WSD_DIRECT_ADDRESSES = (("http", device.http_port, "/wsd/mex"),)
         try:
             return await asyncio.to_thread(self._run_sync, record, params)
         finally:
-            printer_by_ipp.wsd_info = orig
+            printer_by_ipp.wsd_info, printer_by_ipp.WSD_DIRECT_ADDRESSES = orig, orig_direct
 
     def _ricoh(self, device_id="MFG:RICOH;MDL:M 320F;CLS:PRINTER;"):
         return printer_by_ipp.build_record("127.0.0.1", 631, "ipp", "/ipp/print", "2.0", {
@@ -511,9 +610,68 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("\nWSD: SerialNumber=E174M500123, Manufacturer=RICOH, ModelName=M 320F, ModelNumber=M320F, "
                       "FriendlyName=Lab & Print, FirmwareVersion=V2.03, address=%s" % dev.xaddr, fw.warnings[0])
 
+    def _canon(self):
+        return printer_by_ipp.build_record("127.0.0.1", 631, "ipp", "/ipp/print", "2.0", {
+            "printer-make-and-model": ["CND1600 Series"],
+            "printer-device-id": ["MFG:Canon;MDL:D1600 Series UFR II;CLS:PRINTER;"],
+            "printer-uuid": ["urn:uuid:6d4ff0ce-6b11-11d8-8020-5003cfbce10d"],
+            "printer-more-info": ["http://127.0.0.1:80/airprint.html"]})
+
+    async def test_wsd_asked_directly_only_with_use_wsd_direct(self):
+        # silent on udp/3702 (multicast discovery off) but serving its metadata at /wsd/mex
+        async with FakeWsdDevice(answer=False, path="/wsd/mex") as dev:
+            oshv, _ = await self._run_with_wsd_device(self._canon(), {"useWsd": "true"}, dev)
+            self.assertNotIn("serial_number", oshv[0].attrs)
+            self.assertEqual(dev.http_requests, [])  # not asked without useWsdDirect
+            oshv, fw = await self._run_with_wsd_device(self._canon(), {"useWsd": "true", "useWsdDirect": "true"},
+                                                       dev)
+        self.assertEqual((oshv[0].attrs["serial_number"], fw.warnings), ("E174M500123", []))
+        head, body = dev.http_requests[0]
+        self.assertTrue(head.startswith("POST /wsd/mex HTTP/1.1\r\n"))
+        self.assertIn("<wsa:To>urn:uuid:6d4ff0ce-6b11-11d8-8020-5003cfbce10d</wsa:To>", body)  # the IPP uuid
+
+    async def test_dump_asks_wsd_directly_without_setting_serial(self):
+        async with FakeWsdDevice(answer=False, path="/wsd/mex") as dev:
+            oshv, fw = await self._run_with_wsd_device(self._canon(), {"useWsd": "true", "dumpAttributes": "true"},
+                                                       dev)
+        self.assertNotIn("serial_number", oshv[0].attrs)
+        self.assertIn("device-id serial=-, WSD serial=E174M500123,", fw.warnings[0])
+        self.assertIn("\nWSD: SerialNumber=E174M500123, Manufacturer=RICOH, ModelName=M 320F, ModelNumber=M320F, "
+                      "FriendlyName=Lab & Print, FirmwareVersion=V2.03, address=http://127.0.0.1:%d/wsd/mex, "
+                      "asked directly (no WS-Discovery answer)\n" % dev.http_port, fw.warnings[0])
+
+    async def test_escl_serial_used_only_when_enabled(self):
+        self.escl_answer = {"serial": "CNB1X12345", "make_model": "Canon D1600 Series", "note": "",
+                            "url": "http://127.0.0.1:80/eSCL/ScannerCapabilities"}
+        oshv, _ = await self._run_with_record(self._canon(), {})
+        self.assertNotIn("serial_number", oshv[0].attrs)
+        self.assertEqual(self.escl_calls, [])  # off by default: not even asked
+        oshv, fw = await self._run_with_record(self._canon(), {"useEscl": "true"})
+        self.assertEqual((oshv[0].attrs["serial_number"], fw.warnings), ("CNB1X12345", []))
+        oshv, fw = await self._run_with_record(self._canon(), {"dumpAttributes": "true"})
+        self.assertNotIn("serial_number", oshv[0].attrs)
+        self.assertIn("\nESCL: SerialNumber=CNB1X12345, MakeAndModel=Canon D1600 Series, "
+                      "url=http://127.0.0.1:80/eSCL/ScannerCapabilities\n", fw.warnings[0])
+
+    async def test_escl_not_asked_when_an_earlier_source_has_the_serial(self):
+        rec = self._canon()
+        rec["serial"] = "FROMIPP01"
+        oshv, _ = await self._run_with_record(rec, {"useEscl": "true"})
+        self.assertEqual((oshv[0].attrs["serial_number"], self.escl_calls), ("FROMIPP01", []))
+
+    async def test_slp_only_in_the_dump_and_never_the_serial(self):
+        self.slp_answer = {"types": ["service:printer"], "serial": "2PB012345", "note": "",
+                           "attrs": [("service:printer", "(printer-name=D1600 Series),(x-serial-number=2PB012345)")]}
+        oshv, _ = await self._run_with_record(self._canon(), {"useWsd": "true", "useEscl": "true"})
+        self.assertEqual(self.slp_calls, [])
+        oshv, fw = await self._run_with_record(self._canon(), {"dumpAttributes": "true", "useEscl": "true"})
+        self.assertNotIn("serial_number", oshv[0].attrs)
+        self.assertIn("\nSLP: serial-like attribute=2PB012345, types=service:printer\nSLP service:printer "
+                      "attributes: (printer-name=D1600 Series),(x-serial-number=2PB012345)", fw.warnings[-1])
+
     async def test_wsd_failure_never_drops_the_printer(self):
         orig = printer_by_ipp.wsd_info
-        printer_by_ipp.wsd_info = lambda *a: 1 / 0
+        printer_by_ipp.wsd_info = lambda *a, **k: 1 / 0
         try:
             oshv, fw = await self._run_with_record(self._ricoh(), {"useWsd": "true", "dumpAttributes": "true"})
         finally:
@@ -524,7 +682,7 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dump_failure_never_drops_the_printer(self):
         orig_info, orig_summary = printer_by_ipp.wsd_info, printer_by_ipp.format_wsd_summary
-        printer_by_ipp.wsd_info = lambda *a: {"serial": "E174M500123", "note": ""}
+        printer_by_ipp.wsd_info = lambda *a, **k: {"serial": "E174M500123", "note": ""}
         printer_by_ipp.format_wsd_summary = lambda *a: 1 / 0
         try:
             oshv, fw = await self._run_with_record(self._ricoh(), {"useWsd": "true", "dumpAttributes": "true"})
@@ -549,23 +707,24 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
                 raise ricoh_web
             return ricoh_web or {"serial": "W393P800123", "url": "http://x/config", "note": "", "pages": []}
 
-        def fake_explore(ip, transport, start):
-            self.explore_calls.append((ip, start, transports[-1]))
+        def fake_explore(ip, transport, start, bases, more_starts=()):
+            self.explore_calls.append((ip, start, tuple(bases), tuple(more_starts), transports[-1]))
             if isinstance(explore, Exception):
                 raise explore
             return explore or {"serial": "", "base": "https:443", "start": start, "candidates": [],
-                               "note": "no Machine ID found", "fetched": [(start, "HTTP 200, 10 chars")]}
+                               "note": "no serial number / Machine ID found",
+                               "fetched": [(start, "HTTP 200, 10 chars")]}
 
-        saved = (printer_by_ipp.wsd_info, printer_by_ipp.ricoh_web_info, printer_by_ipp.ricoh_web_explore,
+        saved = (printer_by_ipp.wsd_info, printer_by_ipp.ricoh_web_info, printer_by_ipp.web_explore,
                  printer_by_ipp.JavaTransport)
-        printer_by_ipp.wsd_info = lambda *a: {"serial": wsd_serial, "note": "" if wsd_serial else "no answer"}
+        printer_by_ipp.wsd_info = lambda *a, **k: {"serial": wsd_serial, "note": "" if wsd_serial else "no answer"}
         printer_by_ipp.ricoh_web_info = fake_ricoh
-        printer_by_ipp.ricoh_web_explore = fake_explore
+        printer_by_ipp.web_explore = fake_explore
         printer_by_ipp.JavaTransport = lambda *a: (transports.append(a), SocketTransport())[1]
         try:
             oshv, fw = await self._run_with_record(record, params)
         finally:
-            (printer_by_ipp.wsd_info, printer_by_ipp.ricoh_web_info, printer_by_ipp.ricoh_web_explore,
+            (printer_by_ipp.wsd_info, printer_by_ipp.ricoh_web_info, printer_by_ipp.web_explore,
              printer_by_ipp.JavaTransport) = saved
         return oshv, fw, calls
 
@@ -608,33 +767,49 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
                  "fetched": [("/index.html", "HTTP 200, 99 chars, 3 refs")], "note": ""}
         oshv, fw, _ = await self._run_with_sources(rec, {"dumpAttributes": "true"}, ricoh_web=self.NO_ID,
                                                    explore=found)
-        self.assertEqual(self.explore_calls, [("127.0.0.1", "/index.html", (1500, 15000))])
+        self.assertEqual(self.explore_calls, [("127.0.0.1", "/index.html", (("http", 80), ("https", 443)), ("/",),
+                                               (1500, 15000))])
         self.assertNotIn("serial_number", oshv[0].attrs)  # diagnostics only, even with useRicohWeb off or on
         last = fw.warnings[-1]
-        self.assertIn("[part %d/%d]\nRICOH EXPLORE (https:443, start /index.html): Machine ID candidates: "
+        self.assertIn("[part %d/%d]\nWEB EXPLORE (https:443, start /index.html): serial / Machine ID candidates: "
                       "3100R123456 at /api/device/info\nfetched: /index.html HTTP 200" % (
                           len(fw.warnings), len(fw.warnings)), last)
         oshv, fw, _ = await self._run_with_sources(rec, {"dumpAttributes": "true", "useRicohWeb": "true"},
                                                    ricoh_web=self.NO_ID, explore=found)
         self.assertNotIn("serial_number", oshv[0].attrs)
 
-    async def test_explorer_only_in_dump_mode_and_only_without_a_machine_id(self):
+    async def test_explorer_only_in_dump_mode_and_only_without_any_serial(self):
         await self._run_with_sources(self._ricoh(), {"useRicohWeb": "true"}, ricoh_web=self.NO_ID)
         self.assertEqual(self.explore_calls, [])
         await self._run_with_sources(self._ricoh(), {"dumpAttributes": "true"})  # guest pages had the ID
         self.assertEqual(self.explore_calls, [])
-        canon = printer_by_ipp.build_record("127.0.0.1", 631, "ipp", "/ipp/print", "2.0", {
-            "printer-make-and-model": ["Canon D1600 Series"], "printer-device-id": ["MFG:Canon;MDL:D1600;"]})
-        await self._run_with_sources(canon, {"dumpAttributes": "true"}, ricoh_web=self.NO_ID)
-        self.assertEqual(self.explore_calls, [])
+        await self._run_with_sources(self._canon(), {"dumpAttributes": "true"}, wsd_serial="WSD0012345")
+        self.assertEqual(self.explore_calls, [])  # WSD had one (even with useWsd off)
         await self._run_with_sources(self._ricoh(), {"dumpAttributes": "true"}, ricoh_web=self.NO_ID)
-        self.assertEqual(self.explore_calls, [("127.0.0.1", "/index.html", (1500, 15000))])  # no printer-more-info
+        self.assertEqual(self.explore_calls, [("127.0.0.1", "/index.html", (("http", 80), ("https", 443)), ("/",),
+                                               (1500, 15000))])  # no printer-more-info
+
+    async def test_dump_explores_a_canon_from_its_more_info_page(self):
+        oshv, fw, calls = await self._run_with_sources(self._canon(), {"dumpAttributes": "true"})
+        self.assertEqual(calls, [])  # the Ricoh pages are only for Ricoh
+        self.assertEqual(self.explore_calls, [("127.0.0.1", "/airprint.html", (("http", 80), ("https", 443)),
+                                               ("/",), (1500, 15000))])
+        self.assertNotIn("serial_number", oshv[0].attrs)
+        self.assertEqual((self.escl_calls, self.slp_calls), (["127.0.0.1"], ["127.0.0.1"]))
+        self.assertIn("\nWEB EXPLORE (https:443, start /airprint.html): note: no serial number / Machine ID found",
+                      fw.warnings[-1])
+        self.assertIn("\nSLP: note: no SLP answer on udp/427", fw.warnings[-2])
+        self.assertIn("\nESCL: note: no eSCL scanner capabilities (http:80 HTTP 404)\n", fw.warnings[0])
+        rec = self._canon()
+        rec["more_info"] = "https://127.0.0.1:8443/airprint.html"
+        await self._run_with_sources(rec, {"dumpAttributes": "true"})
+        self.assertEqual(self.explore_calls[0][2], (("https", 8443), ("http", 80), ("https", 443)))
 
     async def test_explorer_failure_never_drops_the_printer(self):
         oshv, fw, _ = await self._run_with_sources(self._ricoh(), {"dumpAttributes": "true"},
                                                    ricoh_web=self.NO_ID, explore=ZeroDivisionError("boom"))
         self.assertEqual(oshv[0].ci_type, "netprinter")
-        self.assertIn("\nRICOH EXPLORE (-, start -): note: Ricoh web explore query failed: boom", fw.warnings[-1])
+        self.assertIn("\nWEB EXPLORE (-, start -): note: Web explore query failed: boom", fw.warnings[-1])
 
     async def test_hp_uuid_serial_only_used_when_enabled(self):
         rec = printer_by_ipp.build_record("10.0.0.5", 631, "ipp", "/ipp/print", "2.0", {
@@ -696,7 +871,7 @@ class WsdTests(unittest.IsolatedAsyncioTestCase):
             info = await self._info(dev)
         self.assertEqual(info, {
             "serial": "E174M500123", "manufacturer": "RICOH", "model": "M 320F", "model_number": "M320F",
-            "friendly_name": "Lab & Print", "firmware": "V2.03", "address": dev.xaddr, "note": ""})
+            "friendly_name": "Lab & Print", "firmware": "V2.03", "address": dev.xaddr, "direct": False, "note": ""})
         self.assertIn("<wsd:Types>wsdp:Device</wsd:Types>", dev.udp_messages[0])
         head, body = dev.http_requests[0]
         self.assertTrue(head.startswith("POST /wsd/device HTTP/1.1\r\n"))
@@ -734,6 +909,50 @@ class WsdTests(unittest.IsolatedAsyncioTestCase):
             info = await self._info(dev)
         self.assertEqual((info["serial"], info["note"]), ("", "no WS-Discovery answer on udp/%d" % dev.udp_port))
         self.assertEqual(dev.http_requests, [])
+
+    UUID = "urn:uuid:6d4ff0ce-6b11-11d8-8020-5003cfbce10d"
+
+    async def _direct(self, dev, direct, endpoints=(UUID,)):
+        return await asyncio.to_thread(printer_by_ipp.wsd_info, "127.0.0.1", SocketTransport(), dev.udp_port,
+                                       direct=direct, endpoints=endpoints)
+
+    async def test_asked_directly_when_nothing_answers_on_udp(self):
+        async with FakeWsdDevice(answer=False, path="/wsd/mex") as dev:
+            info = await self._direct(dev, [("http", dev.http_port, "/wsd/mex")])
+        self.assertEqual((info["serial"], info["address"], info["direct"], info["note"]),
+                         ("E174M500123", dev.xaddr, True, ""))
+        self.assertEqual(len(dev.udp_messages), 1)  # the probe went out first
+        targets = [re.search(r"<wsa:To>(.*?)</wsa:To>", body).group(1) for _, body in dev.http_requests]
+        self.assertEqual(targets, [self.UUID])
+        self.assertIn("asked directly (no WS-Discovery answer)", printer_by_ipp.format_wsd_summary(info))
+
+    async def test_asked_directly_with_the_url_when_the_endpoint_id_is_refused(self):
+        async with FakeWsdDevice(answer=False, path="/wsd/mex", refuse=("endpoint",), refusal="fault") as dev:
+            info = await self._direct(dev, [("http", dev.http_port, "/wsd/mex")])
+        self.assertEqual((info["serial"], info["direct"]), ("E174M500123", True))
+        targets = [re.search(r"<wsa:To>(.*?)</wsa:To>", body).group(1) for _, body in dev.http_requests]
+        self.assertEqual(targets, [self.UUID, dev.xaddr])
+
+    async def test_asked_directly_but_nothing_there(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+        s.close()
+        async with FakeWsdDevice(answer=False, path="/wsd/device") as dev:
+            info = await self._direct(dev, [("http", dev.http_port, "/wsd/mex"), ("http", closed_port, "/wsd/mex")],
+                                      endpoints=())
+        self.assertEqual((info["serial"], info["direct"], info["address"]), ("", False, ""))
+        self.assertTrue(info["note"].startswith(
+            "no WS-Discovery answer on udp/%d; asked directly: http://127.0.0.1:%d/wsd/mex metadata request "
+            "answered HTTP 404; http://127.0.0.1:%d/wsd/mex no answer: " % (dev.udp_port, dev.http_port,
+                                                                            closed_port)), info["note"])
+        self.assertEqual(len(dev.http_requests), 1)  # only the URL as target, once
+
+    async def test_direct_addresses_unused_when_the_probe_is_answered(self):
+        async with FakeWsdDevice() as dev:
+            info = await self._direct(dev, [("http", dev.http_port, "/wsd/mex")])
+        self.assertEqual((info["serial"], info["address"], info["direct"]), ("E174M500123", dev.xaddr, False))
+        self.assertEqual([h.split(" ")[1] for h, _ in dev.http_requests], ["/wsd/device"])
 
     async def test_missing_or_placeholder_serial(self):
         cases = [(None, "device metadata has no serial number"),
@@ -916,7 +1135,7 @@ class RicohWebParsingTests(unittest.TestCase):
         self.assertIn(b"Host: 10.0.0.7:8080\r\n", printer_by_ipp.build_http_get("10.0.0.7", 8080, "/"))
 
 
-class RicohExploreTests(unittest.TestCase):
+class WebExploreTests(unittest.TestCase):
     IP = "10.0.0.7"
 
     def _transport(self, site=EXPLORE_SITE, port=443, tls=True, http_redirect=True):
@@ -928,7 +1147,7 @@ class RicohExploreTests(unittest.TestCase):
 
     def test_finds_machine_id_in_data_a_script_loads(self):
         t = self._transport()
-        info = printer_by_ipp.ricoh_web_explore(self.IP, t)
+        info = printer_by_ipp.web_explore(self.IP, t)
         self.assertEqual((info["serial"], info["url"], info["base"], info["note"]),
                          ("3100R123456", "https://10.0.0.7:443/api/device/info", "https:443", ""))
         asked = [p for _port, _tls, p in t.requests]
@@ -947,7 +1166,8 @@ class RicohExploreTests(unittest.TestCase):
         self.assertIn(("/lang/en.json", '{"machineId":"Machine ID","serialNo":"--------"}'), info["hits"])
         summary = printer_by_ipp.format_explore_summary(info)
         self.assertTrue(summary.startswith(
-            "RICOH EXPLORE (https:443, start /index.html): Machine ID candidates: 3100R123456 at /api/device/info\n"
+            "WEB EXPLORE (https:443, start /index.html): serial / Machine ID candidates: 3100R123456 at "
+            "/api/device/info\n"
             "label hits: "), summary)
         self.assertIn('fetched: http:80/index.html redirects to https://10.0.0.7/index.html; /index.html HTTP 200, ',
                       summary)
@@ -959,7 +1179,7 @@ class RicohExploreTests(unittest.TestCase):
 
     def test_m320f_style_ui_refresh_and_language_variants(self):
         t = self._transport(site=M320F_SITE)
-        info = printer_by_ipp.ricoh_web_explore(self.IP, t)
+        info = printer_by_ipp.web_explore(self.IP, t)
         self.assertEqual((info["serial"], info["url"]),
                          ("3100R123456", "https://10.0.0.7:443/machinei.asp?Lang=en-us"))
         # the refresh doesn't use up a level; one language of main.asp; the Machine Information tab first
@@ -973,34 +1193,69 @@ class RicohExploreTests(unittest.TestCase):
 
     def test_request_budget_and_depth(self):
         t = self._transport()
-        info = printer_by_ipp.ricoh_web_explore(self.IP, t, max_fetches=2)
+        info = printer_by_ipp.web_explore(self.IP, t, max_fetches=2)
         self.assertEqual([p for _port, _tls, p in t.requests], ["/index.html", "/index.html", "/status.html"])
         self.assertEqual(dict(info["skipped"])["/js/app.js"], "budget")
-        self.assertEqual((info["serial"], info["note"]), ("", "no Machine ID found"))
+        self.assertEqual((info["serial"], info["note"]), ("", "no serial number / Machine ID found"))
         t = self._transport()
-        info = printer_by_ipp.ricoh_web_explore(self.IP, t, max_depth=1)
+        info = printer_by_ipp.web_explore(self.IP, t, max_depth=1)
         self.assertEqual(dict(info["skipped"])["/api/device/info"], "depth")
         self.assertNotIn("/api/device/info", [p for _port, _tls, p in t.requests])
 
     def test_root_when_there_is_no_start_page_and_machine_id_in_html(self):
         page = "<html><body><table><tr><td>Machine ID</td><td>:</td><td>3100R654321</td></tr></table></body></html>"
         t = ScriptedTransport({(80, False, "/"): _http_response("200 OK", page)})
-        info = printer_by_ipp.ricoh_web_explore(self.IP, t, bases=[("http", 80)])
+        info = printer_by_ipp.web_explore(self.IP, t, bases=[("http", 80)])
         self.assertEqual((info["serial"], info["url"]), ("3100R654321", "http://10.0.0.7:80/"))
         self.assertEqual(info["fetched"][0], ("/index.html", "HTTP 404"))
 
-    def test_redirect_to_a_login_page_is_not_followed(self):
+    def test_redirect_to_a_login_form_is_read_but_a_login_cgi_is_not(self):
+        login = "/login.html?next=/index.html"
+        t = ScriptedTransport({
+            (80, False, "/index.html"): _http_response("302 Found", headers=[("Location", "http://10.0.0.7" + login)]),
+            (80, False, login): _http_response("200 OK", '<form action="/login.cgi" method="post">'
+                                                         '<input name="user"><input type="submit"></form>')})
+        info = printer_by_ipp.web_explore(self.IP, t, bases=[("http", 80)])
+        self.assertEqual(t.requests, [(80, False, "/index.html"), (80, False, login)])
+        self.assertEqual(info["skipped"], [("/login.cgi", "form target")])  # the form is never sent
+        self.assertEqual(info["note"], "no serial number / Machine ID found")
         t = ScriptedTransport({(80, False, "/index.html"): _http_response(
-            "302 Found", headers=[("Location", "http://10.0.0.7/login.html?next=/index.html")])})
-        info = printer_by_ipp.ricoh_web_explore(self.IP, t, bases=[("http", 80)])
+            "302 Found", headers=[("Location", "/cgi-bin/login.cgi?next=/")])})
+        info = printer_by_ipp.web_explore(self.IP, t, bases=[("http", 80)])
         self.assertEqual(t.requests, [(80, False, "/index.html")])
-        self.assertEqual(info["skipped"], [("/login.html?next=/index.html", "unsafe name")])
+        self.assertEqual(info["skipped"], [("/cgi-bin/login.cgi?next=/", "unsafe name")])
         self.assertEqual(info["note"], "no page answered (see fetched)")
+
+    def test_canon_remote_ui_from_the_airprint_page_and_the_root(self):
+        answers = {(80, False, p): _http_response("200 OK", body) for p, body in CANON_SITE.items()}
+        answers[(80, False, "/portal_top.html")] = _http_response("302 Found", headers=[("Location", "/login.html")])
+        t = ScriptedTransport(answers)
+        info = printer_by_ipp.web_explore(self.IP, t, "/airprint.html", bases=[("http", 80), ("https", 443)],
+                                          more_starts=("/",))
+        asked = [p for _port, _tls, p in t.requests]
+        # the root refreshes to the login form: read, never sent; the portal sends a guest back to it
+        self.assertEqual(asked, ["/airprint.html", "/", "/login.html", "/js/login.js", "/portal_top.html"])
+        self.assertEqual(dict(info["skipped"])["/checkLogin.cgi"], "form target")
+        self.assertEqual((info["serial"], info["base"], info["note"]),
+                         ("", "http:80", "no serial number / Machine ID found"))
+        summary = printer_by_ipp.format_explore_summary(info)
+        self.assertIn('/login.html HTTP 200, %d chars, title "Remote UI: Login: D1600 Series", text: Remote UI: '
+                      'Login: D1600 Series Device Name: DET3PRINT Product Name: D1600 Series System Manager Mode'
+                      % len(CANON_SITE["/login.html"]), summary)
+        self.assertIn("/portal_top.html HTTP 302 -> /login.html", summary)
+        self.assertIn("\nstart page HTML: <html><head><title>AirPrint</title>", summary)
+
+    def test_a_serial_number_a_page_shows(self):
+        page = "<table><tr><td>Serial Number</td><td>2PB012345</td></tr></table>"
+        t = ScriptedTransport({(80, False, "/airprint.html"): _http_response("200 OK", "<p>Toner 50%</p>"),
+                               (80, False, "/"): _http_response("200 OK", page)})
+        info = printer_by_ipp.web_explore(self.IP, t, "/airprint.html", bases=[("http", 80)], more_starts=("/",))
+        self.assertEqual((info["serial"], info["url"]), ("2PB012345", "http://10.0.0.7:80/"))
 
     def test_web_server_not_reachable(self):
         t = ScriptedTransport({(80, False, "/index.html"): OSError("refused"),
                                (443, True, "/index.html"): OSError("timed out")})
-        info = printer_by_ipp.ricoh_web_explore(self.IP, t)
+        info = printer_by_ipp.web_explore(self.IP, t)
         self.assertEqual((info["base"], info["note"]), ("", "web server not reachable"))
         self.assertIn("note: web server not reachable", printer_by_ipp.format_explore_summary(info))
 
@@ -1023,14 +1278,133 @@ class RicohExploreTests(unittest.TestCase):
         for path in ("/printerStatus.html", "/machineInformation.html", "/assets/index-4f2a.js", "/address.html",
                      "/model.json", "/api/device/info", "/web/guest/en/websys/status/configuration.cgi"):
             self.assertFalse(printer_by_ipp.unsafe_ref(path), path)
+        # reading a login form (or its script) logs nobody in; anything else stays unsafe
+        for path in ("/login.html", "/login.html?next=/index.html", "/js/login.js", "/Logon.htm"):
+            self.assertFalse(printer_by_ipp.unsafe_ref(path, login_page_ok=True), path)
+        for path in ("/checkLogin.cgi", "/login.cgi?user=guest", "/logout.html", "/login/settings.html",
+                     "/admin/login.html"):
+            self.assertTrue(printer_by_ipp.unsafe_ref(path, login_page_ok=True), path)
+        # a plain link to the login form is read; one with a query string isn't
+        self.assertEqual(printer_by_ipp._fetch_policy("/login.html"), "fetch")
+        self.assertEqual(printer_by_ipp._fetch_policy("/login.html?user=guest"), "unsafe name")
 
     def test_more_info_path_and_split_text(self):
         self.assertEqual(printer_by_ipp.more_info_path("http://170.191.7.220:80/index.html"), "/index.html")
         self.assertEqual(printer_by_ipp.more_info_path("https://printer.local"), "/")
         self.assertEqual(printer_by_ipp.more_info_path(""), "/index.html")
+        bases = printer_by_ipp.more_info_bases
+        self.assertEqual(bases("http://170.191.7.239:80/airprint.html"), (("http", 80), ("https", 443)))
+        self.assertEqual(bases("https://printer.local/x"), (("https", 443), ("http", 80)))
+        self.assertEqual(bases("http://10.0.0.7:8080/"), (("http", 8080), ("http", 80), ("https", 443)))
+        self.assertEqual(bases(""), (("http", 80), ("https", 443)))
         self.assertEqual(printer_by_ipp.split_text("a" * 5 + "\n" + "b" * 5, size=8), ["aaaaa", "bbbbb"])
         self.assertEqual(printer_by_ipp.split_text("c" * 10, size=4), ["cccc", "cccc", "cc"])
         self.assertEqual(printer_by_ipp.split_text(""), [])
+
+
+ESCL_CAPS = ('<?xml version="1.0" encoding="UTF-8"?>'
+             '<scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" '
+             'xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm"><pwg:Version>2.63</pwg:Version>'
+             '<pwg:MakeAndModel>Canon MF743C/745C</pwg:MakeAndModel><pwg:SerialNumber>%s</pwg:SerialNumber>'
+             '<scan:UUID>00000000-0000-1000-8000-5003cfbce10d</scan:UUID>'
+             '<scan:AdminURI>http://10.0.0.7/</scan:AdminURI><scan:Platen/></scan:ScannerCapabilities>')
+
+
+class EsclTests(unittest.TestCase):
+    IP = "10.0.0.7"
+    PATH = "/eSCL/ScannerCapabilities"
+
+    def test_serial_from_scanner_capabilities(self):
+        t = ScriptedTransport({(80, False, self.PATH): _http_response("200 OK", ESCL_CAPS % "2PB012345")})
+        info = printer_by_ipp.escl_info(self.IP, t)
+        self.assertEqual(info, {"serial": "2PB012345", "make_model": "Canon MF743C/745C",
+                                "uuid": "00000000-0000-1000-8000-5003cfbce10d", "admin_uri": "http://10.0.0.7/",
+                                "version": "2.63", "url": "http://10.0.0.7:80/eSCL/ScannerCapabilities", "note": ""})
+        self.assertEqual(t.requests, [(80, False, self.PATH)])
+        self.assertEqual(printer_by_ipp.format_escl_summary(info),
+                         "ESCL: SerialNumber=2PB012345, MakeAndModel=Canon MF743C/745C, "
+                         "UUID=00000000-0000-1000-8000-5003cfbce10d, AdminURI=http://10.0.0.7/, Version=2.63, "
+                         "url=http://10.0.0.7:80/eSCL/ScannerCapabilities")
+
+    def test_https_when_http_redirects_or_does_not_answer(self):
+        for answer in (_http_response("301 Moved", headers=[("Location", "https://10.0.0.7/eSCL/ScannerCapabilities")]),
+                       ConnectionRefusedError("refused")):
+            t = ScriptedTransport({(80, False, self.PATH): answer,
+                                   (443, True, self.PATH): _http_response("200 OK", ESCL_CAPS % "2PB012345")})
+            info = printer_by_ipp.escl_info(self.IP, t)
+            self.assertEqual((info["serial"], info["url"]), ("2PB012345", "https://10.0.0.7:443" + self.PATH))
+
+    def test_no_escl(self):
+        t = ScriptedTransport({})
+        info = printer_by_ipp.escl_info(self.IP, t)
+        self.assertEqual((info["serial"], info["note"]), ("", "no eSCL scanner capabilities (http:80 HTTP 404)"))
+        self.assertEqual(t.requests, [(80, False, self.PATH)])  # HTTPS would answer the same
+        t = ScriptedTransport({(80, False, self.PATH): OSError("refused"),
+                               (443, True, self.PATH): OSError("timed out")})
+        self.assertEqual(printer_by_ipp.escl_info(self.IP, t)["note"],
+                         "no eSCL scanner capabilities (http:80 no answer: refused; https:443 no answer: timed out)")
+        t = ScriptedTransport({(80, False, self.PATH): _http_response("200 OK", "<html><body>Login</body></html>")})
+        self.assertEqual(printer_by_ipp.escl_info(self.IP, t)["note"], "no eSCL scanner capabilities (http:80 HTTP "
+                         "200 without scanner capabilities: <html><body>Login</body></html>)")
+
+    def test_missing_or_placeholder_serial(self):
+        for caps, note in ((ESCL_CAPS.replace("<pwg:SerialNumber>%s</pwg:SerialNumber>", ""),
+                            "scanner capabilities have no serial number"),
+                           (ESCL_CAPS % "000000000", 'placeholder serial "000000000" ignored')):
+            t = ScriptedTransport({(80, False, self.PATH): _http_response("200 OK", caps)})
+            info = printer_by_ipp.escl_info(self.IP, t)
+            self.assertEqual((info["serial"], info["make_model"], info["note"]), ("", "Canon MF743C/745C", note))
+
+
+class SlpTests(unittest.IsolatedAsyncioTestCase):
+    async def _info(self, agent, **kw):
+        return await asyncio.to_thread(printer_by_ipp.slp_info, "127.0.0.1", SocketTransport(), agent.port, **kw)
+
+    async def test_service_types_and_their_attributes(self):
+        async with FakeSlpAgent() as agent:
+            info = await self._info(agent)
+        self.assertEqual(info, {
+            "types": ["service:printer", "service:x-cpca"], "serial": "2PB012345", "note": "",
+            "attrs": [("service:printer", FakeSlpAgent.ATTRS["service:printer"]),
+                      ("service:x-cpca", FakeSlpAgent.ATTRS["service:x-cpca"])]})
+        requests = [FakeSlpAgent.parse(r) for r in agent.requests]
+        self.assertEqual([(f, s) for f, _xid, s in requests], [
+            (9, ["", None, "DEFAULT"]),  # all naming authorities, scope DEFAULT
+            (6, ["", "service:printer", "DEFAULT", "", ""]),
+            (6, ["", "service:x-cpca", "DEFAULT", "", ""])])
+        self.assertEqual(len({xid for _f, xid, _s in requests}), 3)
+        self.assertEqual(printer_by_ipp.format_slp_summary(info).split("\n"), [
+            "SLP: serial-like attribute=2PB012345, types=service:printer, service:x-cpca",
+            "SLP service:printer attributes: " + FakeSlpAgent.ATTRS["service:printer"],
+            "SLP service:x-cpca attributes: " + FakeSlpAgent.ATTRS["service:x-cpca"]])
+
+    async def test_no_answer(self):
+        async with FakeSlpAgent(mode="silent") as agent:
+            info = await self._info(agent)
+        self.assertEqual(info, {"types": [], "attrs": [], "serial": "", "note": "no SLP answer on udp/%d" % agent.port})
+        self.assertEqual(printer_by_ipp.format_slp_summary(info), "SLP: note: no SLP answer on udp/%d" % agent.port)
+
+    async def test_other_scope_and_slpv1(self):
+        async with FakeSlpAgent(mode="scope") as agent:
+            info = await self._info(agent)
+        self.assertEqual(info["note"], "SLP error 4 (scope not supported) for the service types in scope DEFAULT")
+        self.assertEqual(info["attrs"], [("service:printer", "SLP error 4 (scope not supported)")])
+        async with FakeSlpAgent(mode="scope") as agent:
+            info = await self._info(agent, scope="CANON")
+        self.assertEqual(info["serial"], "2PB012345")
+        async with FakeSlpAgent(mode="v1") as agent:
+            info = await self._info(agent)
+        self.assertEqual(info["note"], "SLP error 9 (version not supported) for the service types in scope DEFAULT")
+
+    def test_replies_to_other_requests_are_ignored(self):
+        reply = (bytes([2, 10]) + (20).to_bytes(3, "big") + b"\x00" * 5 + (7).to_bytes(2, "big") + b"\x00\x02en" +
+                 struct.pack(">HH", 0, 0))
+        self.assertEqual(printer_by_ipp.parse_slp_reply(reply, 7, 10), (0, ""))
+        self.assertIsNone(printer_by_ipp.parse_slp_reply(reply, 8, 10))  # another XID
+        self.assertIsNone(printer_by_ipp.parse_slp_reply(reply, 7, 7))  # not the reply asked for
+        self.assertIsNone(printer_by_ipp.parse_slp_reply(b"\x02\x0a", 7, 10))
+        request = printer_by_ipp.build_slp_attr_request(513, "service:printer")
+        self.assertEqual(FakeSlpAgent.parse(request), (6, 513, ["", "service:printer", "DEFAULT", "", ""]))
 
 
 @unittest.skipUnless(JYTHON_JAR and JAVA, "set JYTHON_JAR to a jython-standalone 2.7 jar")
@@ -1046,13 +1420,13 @@ class JythonTransportTests(unittest.IsolatedAsyncioTestCase):
         got = json.loads(out.decode().strip().splitlines()[-1])
         self.assertEqual((got["serial"], got["note"]), ("W393P800123", ""))
 
-    async def test_ricoh_explore_over_java_http_with_a_large_script(self):
+    async def test_web_explore_over_java_http_with_a_large_script(self):
         site = dict(EXPLORE_SITE)
         site["/js/app.js"] = "var pad='%s';\n%s" % ("x" * 400000, site["/js/app.js"])  # SPA bundles are big
         async with FakeWebSite(site) as web:
             proc = await asyncio.create_subprocess_exec(
                 JAVA, "-jar", JYTHON_JAR, os.path.join(UCMDB_DIR, "jython_probe.py"),
-                "127.0.0.1", "--ricoh-explore", str(web.port),
+                "127.0.0.1", "--web-explore", str(web.port),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             out, err = await asyncio.wait_for(proc.communicate(), 180)
         self.assertEqual(proc.returncode, 0, err.decode())
@@ -1073,6 +1447,43 @@ class JythonTransportTests(unittest.IsolatedAsyncioTestCase):
         got = json.loads(out.decode().strip().splitlines()[-1])
         self.assertEqual((got["serial"], got["address"], got["friendly_name"], got["note"]),
                          ("E174M500123", dev.xaddr, "Lab & Print", ""))
+
+    async def _jython(self, *args):
+        proc = await asyncio.create_subprocess_exec(
+            JAVA, "-jar", JYTHON_JAR, os.path.join(UCMDB_DIR, "jython_probe.py"), *args,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(), 180)
+        self.assertEqual(proc.returncode, 0, err.decode())
+        return json.loads(out.decode().strip().splitlines()[-1])
+
+    async def test_wsd_asked_directly_over_java(self):
+        async with FakeWsdDevice(answer=False, path="/wsd/mex") as dev:
+            got = await self._jython("127.0.0.1", "--wsd", str(dev.udp_port), "--direct", str(dev.http_port))
+        self.assertEqual((got["serial"], got["address"], got["direct"], got["note"]),
+                         ("E174M500123", dev.xaddr, True, ""))
+
+    async def test_escl_over_java_http(self):
+        async with FakeWebSite({"/eSCL/ScannerCapabilities": ESCL_CAPS % "2PB012345"}) as web:
+            got = await self._jython("127.0.0.1", "--escl", str(web.port))
+        self.assertEqual((got["serial"], got["make_model"], got["note"]), ("2PB012345", "Canon MF743C/745C", ""))
+
+    async def test_slp_over_java_udp(self):
+        async with FakeSlpAgent() as agent:
+            got = await self._jython("127.0.0.1", "--slp", str(agent.port))
+        self.assertEqual((got["types"], got["serial"], got["note"]),
+                         (["service:printer", "service:x-cpca"], "2PB012345", ""))
+        self.assertEqual(got["attrs"][0], ["service:printer", FakeSlpAgent.ATTRS["service:printer"]])
+        async with FakeSlpAgent(mode="silent") as agent:
+            got = await self._jython("127.0.0.1", "--slp", str(agent.port))
+        self.assertEqual(got["note"], "no SLP answer on udp/%d" % agent.port)
+
+    async def test_canon_web_ui_over_java_http(self):
+        async with FakeWebSite(CANON_SITE) as web:
+            got = await self._jython("127.0.0.1", "--web-explore", str(web.port), "--path", "/airprint.html")
+        self.assertEqual([p for p, _o in got["fetched"]],
+                         ["/airprint.html", "/", "/login.html", "/js/login.js", "/portal_top.html"])
+        self.assertEqual(web.requests, ["/airprint.html", "/", "/login.html", "/js/login.js", "/portal_top.html"])
+        self.assertEqual(got["note"], "no serial number / Machine ID found")
 
     async def test_java_transport_matches_python_scanner(self):
         fp, server, port = await _start("ok")

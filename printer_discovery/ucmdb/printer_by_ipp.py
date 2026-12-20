@@ -25,7 +25,11 @@ Adapter parameters (all optional):
   reportServiceEndpoint  'false' to skip the tcp/631 service endpoint CI
   dumpAttributes     'true' to also ask the printer for ALL its IPP attributes
                      and show them as job warnings (diagnostics, for finding
-                     where a vendor exposes its serial number); default false
+                     where a vendor exposes its serial number), together with
+                     what WSD, eSCL, SLP (and for Ricoh the web pages) answer,
+                     and, when none of them gave a serial number, what the
+                     printer's web UI shows without a login (see web_explore);
+                     never changes the serial number reported; default false
   reportMacFromUuid  'false' to skip reporting an Interface CI with the MAC
                      address embedded in printer-uuid (see mac_from_uuid);
                      default true
@@ -37,13 +41,20 @@ Adapter parameters (all optional):
                      over HTTP) for its serial number when the device ID has
                      none (see wsd_info); default false. With dumpAttributes
                      on, the WSD answer is also shown in the dump.
+  useWsdDirect       with useWsd, 'true' to also send that Get straight to
+                     the metadata address Canon devices use
+                     (WSD_DIRECT_ADDRESSES) when nothing answers the
+                     WS-Discovery probe, and use the serial number found
+                     there; default false. The dump always shows that answer.
   useRicohWeb        'true' to read a Ricoh printer's Machine ID (its serial
                      number) from the Web Image Monitor pages it shows to
                      guests, when the device ID and WSD have none (see
                      ricoh_web_info); default false. With dumpAttributes on,
-                     the outcome is also shown in the dump, and when those
-                     pages have no Machine ID the dump also explores the
-                     printer's own web UI (see ricoh_web_explore).
+                     the outcome is also shown in the dump.
+  useEscl            'true' to read the serial number from an MFP's eSCL
+                     (AirScan) scanner capabilities when the sources above
+                     have none (see escl_info); default false. With
+                     dumpAttributes on, the answer is also shown in the dump.
 """
 import re
 import struct
@@ -712,25 +723,96 @@ def usable_serial(value):
     return s
 
 
-def wsd_info(ip, transport, port=WSD_PORT):
+# Where a device serves its WSD metadata even when it answers no WS-Discovery
+# probe (e.g. a Canon with multicast discovery turned off): Canon devices
+# named http://<ip>:80/wsd/mex as their metadata address.
+WSD_DIRECT_ADDRESSES = (('http', 80, '/wsd/mex'),)
+
+
+def _wsd_metadata(ip, transport, scheme, http_port, path, targets):
+    """
+    WS-Transfer Get of the device metadata at one address, trying each wsa:To
+    target in turn. Returns (metadata dict, '') or (None, why there is none).
+    """
+    note = ''
+    for to in targets:
+        payload = build_wsd_get(_new_message_id(), to).encode('utf-8')
+        request = build_http_request(ip, http_port, path, payload, _SOAP_CONTENT_TYPE)
+        try:
+            body = parse_http_response(transport.exchange(ip, http_port, scheme == 'https', request))
+        except HttpStatusError as e:
+            note = 'metadata request answered HTTP %d' % e.status
+            continue
+        text = _decode_text(body)
+        meta = parse_wsd_metadata(text)
+        if any(meta.values()):
+            return meta, ''
+        fault = soap_fault(text)  # e.g. a SOAP Fault sent with HTTP 200: try the next target
+        if fault is None:
+            note = 'metadata response holds no device metadata'
+        else:
+            note = 'metadata request answered a SOAP fault' + (': %s' % fault if fault else '')
+    return None, note
+
+
+def _with_metadata(info, meta):
+    info.update(meta)
+    info['serial'] = usable_serial(meta['serial'])
+    if not meta['serial']:
+        info['note'] = 'device metadata has no serial number'
+    elif not info['serial']:
+        info['note'] = 'placeholder serial "%s" ignored' % meta['serial']
+    else:
+        info['note'] = ''
+    return info
+
+
+def _wsd_targets(*candidates):
+    targets = []
+    for t in candidates:
+        if t and t not in targets:
+            targets.append(t)
+    return targets
+
+
+def wsd_info(ip, transport, port=WSD_PORT, direct=(), endpoints=()):
     """
     Asks the device itself over WSD, read-only and without credentials:
     a directed WS-Discovery Probe to udp/3702 (Resolve if the answer has no
     address), then a WS-Transfer Get of its metadata over HTTP.
 
+    When nothing answers on udp, the Get is sent straight to each of the
+    direct (scheme, port, path) addresses (see WSD_DIRECT_ADDRESSES), with
+    the likely endpoint ids (e.g. the IPP printer-uuid), then the URL, as
+    wsa:To. Metadata found that way has 'direct' set.
+
     transport must provide udp_request(ip, port, payload) -> [reply bytes]
     and exchange(ip, port, tls, request_bytes) -> raw HTTP response bytes.
     Returns a dict: serial, manufacturer, model, model_number, friendly_name,
-    firmware, address (metadata URL) and note (why no serial was found).
+    firmware, address (metadata URL), direct and note (why no serial was found).
     """
     info = {'serial': '', 'manufacturer': '', 'model': '', 'model_number': '',
-            'friendly_name': '', 'firmware': '', 'address': '', 'note': ''}
+            'friendly_name': '', 'firmware': '', 'address': '', 'direct': False, 'note': ''}
     probe_id = _new_message_id()
     matches = []
     for reply in transport.udp_request(ip, port, build_wsd_probe(probe_id).encode('utf-8')):
         matches.extend(parse_wsd_matches(_decode_text(reply), probe_id))
     if not matches:
         info['note'] = 'no WS-Discovery answer on udp/%d' % port
+        tried = []
+        for scheme, http_port, path in direct:
+            url = '%s://%s:%d%s' % (scheme, ip, http_port, path)
+            try:
+                meta, why = _wsd_metadata(ip, transport, scheme, http_port, path,
+                                          _wsd_targets(*(list(endpoints) + [url])))
+            except CATCHABLE as e:
+                meta, why = None, 'no answer: %s' % _error_text(e)[:80]
+            if meta:
+                info.update(address=url, direct=True)
+                return _with_metadata(info, meta)
+            tried.append('%s %s' % (url, why))
+        if tried:
+            info['note'] += '; asked directly: %s' % '; '.join(tried)
         return info
     match = matches[0]
     xaddrs = list(match['xaddrs'])
@@ -745,37 +827,9 @@ def wsd_info(ip, transport, port=WSD_PORT):
         return info
     url, scheme, http_port, path = chosen
     info['address'] = url
-    targets = []
-    for t in (match['epr'], url):  # DPWS wants the endpoint id; a few devices want the URL
-        if t and t not in targets:
-            targets.append(t)
-    note = ''
-    for to in targets:
-        payload = build_wsd_get(_new_message_id(), to).encode('utf-8')
-        request = build_http_request(ip, http_port, path, payload, _SOAP_CONTENT_TYPE)
-        try:
-            body = parse_http_response(transport.exchange(ip, http_port, scheme == 'https', request))
-        except HttpStatusError as e:
-            note = 'metadata request answered HTTP %d' % e.status
-            continue
-        text = _decode_text(body)
-        meta = parse_wsd_metadata(text)
-        if not any(meta.values()):  # e.g. a SOAP Fault sent with HTTP 200: try the next target
-            fault = soap_fault(text)
-            if fault is None:
-                note = 'metadata response holds no device metadata'
-            else:
-                note = 'metadata request answered a SOAP fault' + (': %s' % fault if fault else '')
-            continue
-        info.update(meta)
-        info['serial'] = usable_serial(meta['serial'])
-        if not meta['serial']:
-            info['note'] = 'device metadata has no serial number'
-        elif not info['serial']:
-            info['note'] = 'placeholder serial "%s" ignored' % meta['serial']
-        return info
-    info['note'] = note
-    return info
+    # DPWS wants the endpoint id; a few devices want the URL
+    meta, info['note'] = _wsd_metadata(ip, transport, scheme, http_port, path, _wsd_targets(match['epr'], url))
+    return _with_metadata(info, meta) if meta else info
 
 
 def format_wsd_summary(wsd):
@@ -786,6 +840,8 @@ def format_wsd_summary(wsd):
               ('model_number', 'ModelNumber'), ('friendly_name', 'FriendlyName'),
               ('firmware', 'FirmwareVersion'), ('address', 'address'))
     parts = ['%s=%s' % (label, wsd[key]) for key, label in labels if wsd.get(key)]
+    if wsd.get('direct'):
+        parts.append('asked directly (no WS-Discovery answer)')
     if wsd.get('note'):
         parts.append('note: %s' % wsd['note'])
     return 'WSD: %s' % (', '.join(parts) if parts else 'no data')
@@ -935,12 +991,15 @@ def format_ricoh_summary(info, limit=1500):
 
 
 # ---------------------------------------------------------------------------
-# Ricoh web explorer: diagnostics only (runs with dumpAttributes), for models
-# whose web UI is not the classic Web Image Monitor, e.g. the M 320F, whose
-# IPP printer-more-info points at /index.html. It reads that start page and
-# then, breadth first, the pages, scripts and status/info data they
-# reference, to show where the Machine ID is. GET only, same device only,
-# never a name that suggests a change (reset, save, login, print...).
+# Web UI explorer: diagnostics only (runs with dumpAttributes), for printers
+# no other source gave a serial number, e.g. a Ricoh M 320F, whose web UI is
+# not the classic Web Image Monitor, or a Canon D1600. It reads the page IPP
+# printer-more-info points at (/index.html, /airprint.html...) and the root
+# page, then, breadth first, the pages, scripts and status/info data they
+# reference, to show where (and whether, without logging in) the serial
+# number is shown. GET only, same device only, never a name that suggests a
+# change (reset, save, login, print...); a login form is only read when the
+# device itself sends the browser there, and is never sent.
 # ---------------------------------------------------------------------------
 
 _EXPLORE_HEADERS = (('Cookie', 'cookieOnOffChecker=on'),
@@ -968,6 +1027,7 @@ _UNSAFE_WORDS = ('set', 'setup', 'settings', 'save', 'write', 'update', 'remove'
                  'modify', 'put', 'post', 'do', 'exec', 'cmd', 'command', 'action', 'init', 'initialize', 'format',
                  'test', 'job', 'jobs', 'scan', 'fax', 'mail', 'send', 'cert', 'admin', 'auth', 'login', 'logon',
                  'signin', 'power', 'sleep', 'wizard', 'import', 'export', 'backup', 'restore', 'install')
+_LOGIN_WORDS = ('login', 'logon', 'signin')
 _WORD_RE = re.compile(r'[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+')
 _LABEL_RE = re.compile(r'machine[\s_-]*id|serial[\s_-]*(?:no\b|num)', re.I)
 _ID_KEYS = (r'machine[\s_-]*id', r'serial[\s_-]*(?:no|num(?:ber)?)')  # Machine ID first
@@ -1008,13 +1068,22 @@ def resolve_ref(ref, doc_dir, ip):
     return norm + (sep + query if sep else '')
 
 
-def unsafe_ref(ref):
-    """True when a path's name suggests that requesting it could change something (reset, save, login, print...)."""
+def unsafe_ref(ref, login_page_ok=False):
+    """
+    True when a path's name suggests that requesting it could change
+    something (reset, save, login, print...). With login_page_ok, a static
+    page or script (.html, .htm, .js) is not unsafe just for being named
+    login: reading the form logs nobody in (sending it would, and the
+    explorer never does).
+    """
     low = ref.lower()
     if any(s in low for s in _UNSAFE_SUBSTRINGS):
         return True
+    login_page = login_page_ok and _STATIC_EXT_RE.search(ref.split('?', 1)[0])
     for word in _WORD_RE.findall(ref):
         w = word.lower()
+        if login_page and w in _LOGIN_WORDS:
+            continue
         if w in _UNSAFE_WORDS or (w.startswith(('print', 'test', 'setting')) and w not in ('printer', 'printers')):
             return True
     return False
@@ -1025,7 +1094,7 @@ def _fetch_policy(path):
     name = path.split('?', 1)[0]
     if _SKIP_EXT_RE.search(name):
         return 'skip'  # images, styles, fonts
-    if unsafe_ref(path):
+    if unsafe_ref(path, login_page_ok='?' not in path):  # a plain link to the login form is read too
         return 'unsafe name'
     if _LIBRARY_RE.search(name.rsplit('/', 1)[-1]):
         return 'library'
@@ -1108,21 +1177,32 @@ def more_info_path(more_info):
     return (m.group(1) or '/') if m else '/index.html'
 
 
-def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
-                      max_fetches=_EXPLORE_MAX_FETCHES, max_depth=_EXPLORE_MAX_DEPTH):
-    """
-    Diagnostics for Ricoh web UIs other than the classic Web Image Monitor:
-    reads the start page, then breadth first the pages, scripts and
-    status/info data it references (up to max_fetches requests, max_depth
-    links away), and collects Machine ID candidates and where the label
-    appears. Uses HTTP on port 80, or HTTPS when port 80 redirects there or
-    doesn't answer. Only GET, only this device, never a name unsafe_ref
-    flags, never a form target, images, styles or script libraries.
+def more_info_bases(more_info, defaults=RICOH_WEB_BASES):
+    """The web server bases to try, the one IPP printer-more-info names first."""
+    m = _URL_RE.match((more_info or '').strip())
+    if not m:
+        return tuple(defaults)
+    scheme = m.group(1).lower()
+    first = (scheme, int(m.group(3)) if m.group(3) else (443 if scheme == 'https' else 80))
+    return (first,) + tuple(b for b in defaults if b != first)
 
-    Returns a dict: serial and url (the first Machine ID candidate), base,
-    start, candidates [(value, path)], fetched [(path, outcome)], hits
-    [(path, text around the label)], skipped [(path, why)], head (start of
-    the start page's HTML) and note.
+
+def web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
+                max_fetches=_EXPLORE_MAX_FETCHES, max_depth=_EXPLORE_MAX_DEPTH, more_starts=()):
+    """
+    Diagnostics for printer web UIs: reads the start page (and the
+    more_starts pages, e.g. '/'), then breadth first the pages, scripts and
+    status/info data they reference (up to max_fetches requests, max_depth
+    links away), and collects serial number / Machine ID candidates and
+    where the label appears. Uses the first of bases that answers (HTTP on
+    port 80 by default, or HTTPS when port 80 redirects there or doesn't
+    answer). Only GET, only this device, never a name unsafe_ref flags,
+    never a form target, images, styles or script libraries.
+
+    Returns a dict: serial and url (the first candidate), base, start,
+    candidates [(value, path)], fetched [(path, outcome)], hits [(path, text
+    around the label)], skipped [(path, why)], head (start of the first
+    page's HTML) and note.
     """
     info = {'serial': '', 'url': '', 'base': '', 'start': start, 'candidates': [], 'fetched': [],
             'hits': [], 'skipped': [], 'head': '', 'note': ''}
@@ -1149,6 +1229,11 @@ def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
     queue = [(path, 0, _doc_dir(path), first)]
     seen = set([path])
     pages = set([path.split('?', 1)[0]])  # paths without their query, to skip ?Lang=... variants
+    for extra in more_starts:
+        if extra not in seen:
+            seen.add(extra)
+            pages.add(extra.split('?', 1)[0])
+            queue.append((extra, 0, _doc_dir(extra), None))
     fetches = 1
     while queue:
         path, depth, doc_dir, result = queue.pop(0)
@@ -1206,7 +1291,7 @@ def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
             if how == 'form':
                 policy = 'form target'
             elif follow:
-                policy = 'unsafe name' if unsafe_ref(target) else 'fetch'
+                policy = 'unsafe name' if unsafe_ref(target, login_page_ok=True) else 'fetch'
             else:
                 policy = _fetch_policy(target)
             if policy == 'skip':
@@ -1227,7 +1312,8 @@ def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
         targets.sort(key=lambda t: 0 if _ID_PAGE_RE.search(t[0]) else 1 if _PRIORITY_RE.search(t[0]) else 2)
         queue.extend((t, d, doc_dir, None) for t, d in targets)
     if not info['serial']:
-        info['note'] = ('no Machine ID found' if any(o.startswith('HTTP 200') for _p, o in info['fetched'])
+        info['note'] = ('no serial number / Machine ID found' if any(o.startswith('HTTP 200')
+                                                                     for _p, o in info['fetched'])
                         else 'no page answered (see fetched)')
     return info
 
@@ -1235,11 +1321,11 @@ def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
 def format_explore_summary(info, limit=6000):
     """A few lines for the attribute dump, most useful first (split into parts by split_text)."""
     if not info:
-        return 'RICOH EXPLORE: not run'
+        return 'WEB EXPLORE: not run'
     found = ', '.join('%s at %s' % c for c in info.get('candidates', []))
-    lines = ['RICOH EXPLORE (%s, start %s): %s' % (
+    lines = ['WEB EXPLORE (%s, start %s): %s' % (
         info.get('base') or '-', info.get('start', '-'),
-        'Machine ID candidates: %s' % found if found else 'note: %s' % info.get('note', ''))]
+        'serial / Machine ID candidates: %s' % found if found else 'note: %s' % info.get('note', ''))]
     if info.get('hits'):
         lines.append('label hits: ' + ' || '.join('%s: %s' % h for h in info['hits']))
     if info.get('fetched'):
@@ -1261,6 +1347,192 @@ def split_text(text, size=3000):
         parts.append(text[:cut])
         text = text[cut:].lstrip('\n')
     return parts + [text] if text else parts
+
+
+# ---------------------------------------------------------------------------
+# eSCL (AirScan): the scanner capabilities an MFP gives to any scan client
+# (macOS, Android, sane-airscan) with one GET, no login. Many list the
+# device's serial number (pwg:SerialNumber). Pure Python 2/3.
+# ---------------------------------------------------------------------------
+
+ESCL_PATH = '/eSCL/ScannerCapabilities'
+ESCL_BASES = (('http', 80), ('https', 443))
+
+
+def escl_info(ip, transport, bases=ESCL_BASES, path=ESCL_PATH):
+    """
+    Reads an MFP's eSCL scanner capabilities, read-only and without
+    credentials: HTTP on port 80, HTTPS on 443 when port 80 doesn't answer
+    or redirects there.
+
+    Returns a dict: serial, make_model, uuid, admin_uri, version, url (where
+    the capabilities came from) and note (why there is no serial number).
+    """
+    info = {'serial': '', 'make_model': '', 'uuid': '', 'admin_uri': '', 'version': '', 'url': '', 'note': ''}
+    tried = []
+    for scheme, port in bases:
+        try:
+            status, location, text = _http_get_any(ip, transport, scheme, port, path)
+        except CATCHABLE as e:
+            tried.append('%s:%d no answer: %s' % (scheme, port, _error_text(e)[:60]))
+            continue
+        if status != 200:
+            tried.append('%s:%d HTTP %d%s' % (scheme, port, status, ' -> %s' % location[:80] if location else ''))
+            if status in _REDIRECTS and location.lower().startswith('https:'):
+                continue
+            break  # the same request over HTTPS would answer the same
+        if not re.search(r'<(?:[\w.-]+:)?ScannerCapabilities[\s>]', text):
+            tried.append('%s:%d HTTP 200 without scanner capabilities: %s' % (
+                scheme, port, ' '.join(text.split())[:80]))
+            break
+        for key, name in (('make_model', 'MakeAndModel'), ('uuid', 'UUID'), ('admin_uri', 'AdminURI'),
+                          ('version', 'Version')):
+            values = [v for v in _xml_texts(text, name) if v]
+            info[key] = values[0] if values else ''
+        raw = ([v for v in _xml_texts(text, 'SerialNumber') if v] or [''])[0]
+        info.update(serial=usable_serial(raw), url='%s://%s:%d%s' % (scheme, ip, port, path))
+        if not raw:
+            info['note'] = 'scanner capabilities have no serial number'
+        elif not info['serial']:
+            info['note'] = 'placeholder serial "%s" ignored' % raw
+        return info
+    info['note'] = 'no eSCL scanner capabilities (%s)' % '; '.join(tried)
+    return info
+
+
+def format_escl_summary(info):
+    """One line for the attribute dump."""
+    if not info:
+        return 'ESCL: not queried'
+    labels = (('serial', 'SerialNumber'), ('make_model', 'MakeAndModel'), ('uuid', 'UUID'),
+              ('admin_uri', 'AdminURI'), ('version', 'Version'), ('url', 'url'))
+    parts = ['%s=%s' % (label, info[key]) for key, label in labels if info.get(key)]
+    if info.get('note'):
+        parts.append('note: %s' % info['note'])
+    return 'ESCL: %s' % (', '.join(parts) if parts else 'no data')
+
+
+# ---------------------------------------------------------------------------
+# SLP (Service Location Protocol v2, RFC 2608) on udp/427: the service types
+# a device announces and their attributes (Canon's "Multicast Discovery"
+# answers SLP). Diagnostics only (dumpAttributes): shows whether a device
+# lists its serial number there. Unicast requests, read-only, no
+# credentials. Pure Python 2/3.
+# ---------------------------------------------------------------------------
+
+SLP_PORT = 427
+SLP_SCOPE = 'DEFAULT'
+_SLP_SRVTYPE_RQST, _SLP_SRVTYPE_RPLY, _SLP_ATTR_RQST, _SLP_ATTR_RPLY = 9, 10, 6, 7
+_SLP_ERRORS = {1: 'language not supported', 2: 'parse error', 4: 'scope not supported',
+               5: 'authentication unknown', 9: 'version not supported', 10: 'internal error',
+               14: 'message not supported'}
+_SLP_SERIAL_RE = re.compile(r'\(([^=()]*serial[^=()]*)=([^()]*)\)', re.I)
+
+
+def _slp_string(s):
+    s = _to_bytes(s)
+    return struct.pack('>H', len(s)) + s
+
+
+def build_slp_request(function, xid, body, lang='en'):
+    """An SLPv2 message: header (version 2, no flags, no extensions) and body."""
+    lang = _to_bytes(lang)
+    length = 14 + len(lang) + len(body)
+    return (struct.pack('>BB', 2, function) + struct.pack('>I', length)[1:] + struct.pack('>H', 0) +
+            b'\x00\x00\x00' + struct.pack('>HH', xid, len(lang)) + lang + body)
+
+
+def build_slp_srvtype_request(xid, scope=SLP_SCOPE):
+    """SrvTypeRqst for the service types of every naming authority."""
+    return build_slp_request(_SLP_SRVTYPE_RQST, xid,
+                             _slp_string('') + struct.pack('>H', 0xFFFF) + _slp_string(scope))
+
+
+def build_slp_attr_request(xid, url, scope=SLP_SCOPE):
+    """AttrRqst for all attributes of a service URL or of every service of a type."""
+    return build_slp_request(_SLP_ATTR_RQST, xid, _slp_string('') + _slp_string(url) + _slp_string(scope) +
+                             _slp_string('') + _slp_string(''))
+
+
+def parse_slp_reply(data, xid, function):
+    """(error code, text) of an SLPv2 SrvTypeRply / AttrRply answering xid; None for anything else."""
+    data = bytearray(data)
+    if len(data) < 18 or data[0] != 2 or data[1] != function or (data[10] << 8 | data[11]) != xid:
+        return None
+    pos = 14 + (data[12] << 8 | data[13])
+    if len(data) < pos + 2:
+        return None
+    error = data[pos] << 8 | data[pos + 1]
+    if len(data) < pos + 4:
+        return error, u''
+    size = data[pos + 2] << 8 | data[pos + 3]
+    return error, bytes(data[pos + 4:pos + 4 + size]).decode('utf-8', 'replace')
+
+
+def _slp_ask(ip, transport, port, request, xid, function):
+    """(error code, text), or None when nothing (or nothing valid) answered."""
+    for reply in transport.udp_request(ip, port, request):
+        answer = parse_slp_reply(reply, xid, function)
+        if answer is not None:
+            return answer
+        if bytearray(reply)[:1] == bytearray(b'\x01'):
+            return 9, u''  # an SLPv1 agent
+    return None
+
+
+def _slp_error(error):
+    return 'SLP error %d (%s)' % (error, _SLP_ERRORS.get(error, 'see RFC 2608'))
+
+
+def slp_info(ip, transport, port=SLP_PORT, scope=SLP_SCOPE, max_types=4):
+    """
+    Asks the device's SLP agent for its service types, then for the
+    attributes of each type (at most max_types).
+
+    transport must provide udp_request(ip, port, payload) -> [reply bytes].
+    Returns a dict: types, attrs [(type, attribute list or error)], serial
+    (the value of an attribute named like a serial number, if any) and note.
+    """
+    import random
+    info = {'types': [], 'attrs': [], 'serial': '', 'note': ''}
+    xid = random.randint(1, 0xFFF0)
+    answer = _slp_ask(ip, transport, port, build_slp_srvtype_request(xid, scope), xid, _SLP_SRVTYPE_RPLY)
+    if answer is None:
+        info['note'] = 'no SLP answer on udp/%d' % port
+        return info
+    error, text = answer
+    if error:
+        info['note'] = '%s for the service types in scope %s' % (_slp_error(error), scope)
+    info['types'] = [t.strip() for t in text.split(',') if t.strip()]
+    for service_type in (info['types'] or ['service:printer'])[:max_types]:
+        xid = (xid + 1) & 0xFFFF or 1
+        answer = _slp_ask(ip, transport, port, build_slp_attr_request(xid, service_type, scope), xid,
+                          _SLP_ATTR_RPLY)
+        if answer is None:
+            info['attrs'].append((service_type, 'no answer'))
+            continue
+        error, attrs = answer
+        info['attrs'].append((service_type, _slp_error(error) if error else attrs or '(no attributes)'))
+        for name, value in _SLP_SERIAL_RE.findall(attrs if not error else ''):
+            if not info['serial']:
+                info['serial'] = usable_serial(value)
+    return info
+
+
+def format_slp_summary(info, limit=3000):
+    """A few lines for the attribute dump (split into parts by split_text)."""
+    if not info:
+        return 'SLP: not queried'
+    parts = []
+    if info.get('serial'):
+        parts.append('serial-like attribute=%s' % info['serial'])
+    if info.get('types'):
+        parts.append('types=%s' % ', '.join(info['types']))
+    if info.get('note'):
+        parts.append('note: %s' % info['note'])
+    lines = ['SLP: %s' % (', '.join(parts) if parts else 'no data')]
+    lines.extend('SLP %s attributes: %s' % a for a in info.get('attrs', []))
+    return '\n'.join(lines)[:limit]
 
 
 class JavaTransport:
@@ -1410,8 +1682,8 @@ def _query_or_note(what, query, summary, ip, transport, logger):
 
 
 def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh=None,
-                 explore=None):
-    """dumpAttributes: every IPP attribute plus the WSD (and Ricoh web) answers, as job warnings."""
+                 explore=None, escl=None, slp=None):
+    """dumpAttributes: every IPP attribute plus what the other sources answered, as job warnings."""
     header = 'IPP dump %s (%s) device-id serial=%s, WSD serial=%s, HP uuid serial candidate=%s, uuid MAC=%s' % (
         ip, record['make_model'] or '?', ipp_serial or '-', (wsd or {}).get('serial') or '-',
         hp_uuid_serial or '-', mac_from_uuid(record['uuid'], record) or '-')
@@ -1424,9 +1696,12 @@ def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_u
     summary = format_wsd_summary(wsd)
     if ricoh is not None:
         summary += '\n' + format_ricoh_summary(ricoh)
+    if escl is not None:
+        summary += '\n' + format_escl_summary(escl)
     chunks = [summary + ('\n' + chunks[0] if chunks else '')] + chunks[1:]
-    if explore is not None:
-        chunks.extend(split_text(format_explore_summary(explore)))  # parts of their own: it can be long
+    for extra, fmt in ((slp, format_slp_summary), (explore, format_explore_summary)):
+        if extra is not None:
+            chunks.extend(split_text(fmt(extra)))  # parts of their own: they can be long
     for i, chunk in enumerate(chunks):
         Framework.reportWarning('%s [part %d/%d]\n%s' % (header, i + 1, len(chunks), chunk))
 
@@ -1502,7 +1777,9 @@ def DiscoveryMain(Framework):
     dump = _param(Framework, 'dumpAttributes', 'false').lower() == 'true'
     use_hp_uuid_serial = _param(Framework, 'useHpUuidSerial', 'false').lower() == 'true'
     use_wsd = _param(Framework, 'useWsd', 'false').lower() == 'true'
+    use_wsd_direct = _param(Framework, 'useWsdDirect', 'false').lower() == 'true'
     use_ricoh_web = _param(Framework, 'useRicohWeb', 'false').lower() == 'true'
+    use_escl = _param(Framework, 'useEscl', 'false').lower() == 'true'
 
     try:
         record, _attrs, open_ports, note = probe_host(ip, transport, port, use_tls, DEFAULT_PATHS + extra)
@@ -1519,13 +1796,22 @@ def DiscoveryMain(Framework):
         return ObjectStateHolderVector()
 
     # Serial number sources, in order: IPP device ID, the device's WSD
-    # metadata (useWsd), a Ricoh's web pages (useRicohWeb), the HP
-    # printer-uuid (useHpUuidSerial).
+    # metadata (useWsd; with useWsdDirect also when nothing answers the
+    # WS-Discovery probe), a Ricoh's web pages (useRicohWeb), eSCL scanner
+    # capabilities (useEscl), the HP printer-uuid (useHpUuidSerial).
+    # dumpAttributes asks all of them and shows the answers, plus SLP and,
+    # when none gave a serial number, the printer's web UI.
     ipp_serial = record['serial']
     wsd = None
     if dump or (use_wsd and not record['serial']):
-        wsd = _query_or_note('WSD', wsd_info, format_wsd_summary, ip, transport, logger)
-        if use_wsd and wsd.get('serial') and not record['serial']:
+        direct = WSD_DIRECT_ADDRESSES if (dump or use_wsd_direct) else ()
+        endpoints = [record['uuid']] if record.get('uuid') else []
+
+        def ask_wsd(i, t):
+            return wsd_info(i, t, direct=direct, endpoints=endpoints)
+        wsd = _query_or_note('WSD', ask_wsd, format_wsd_summary, ip, transport, logger)
+        if (use_wsd and wsd.get('serial') and not record['serial']
+                and (use_wsd_direct or not wsd.get('direct'))):
             record['serial'] = wsd['serial']
 
     ricoh = None
@@ -1534,14 +1820,11 @@ def DiscoveryMain(Framework):
         if use_ricoh_web and ricoh.get('serial') and not record['serial']:
             record['serial'] = ricoh['serial']
 
-    explore = None
-    if dump and ricoh is not None and not ricoh.get('serial'):
-        # Diagnostics only (never sets the serial): where does this model's web UI show the Machine ID?
-        # Scripts can be large, so its requests get more time than IPP ones.
-        def explore_web_ui(i, _t):
-            return ricoh_web_explore(i, JavaTransport(connect_ms, max(timeout_ms, 15000)),
-                                     more_info_path(record.get('more_info', '')))
-        explore = _query_or_note('Ricoh web explore', explore_web_ui, format_explore_summary, ip, transport, logger)
+    escl = None
+    if dump or (use_escl and not record['serial']):
+        escl = _query_or_note('eSCL', escl_info, format_escl_summary, ip, transport, logger)
+        if use_escl and escl.get('serial') and not record['serial']:
+            record['serial'] = escl['serial']
 
     hp_uuid_serial = ''
     if is_hp(record):
@@ -1549,11 +1832,26 @@ def DiscoveryMain(Framework):
         if hp_uuid_serial and not record['serial'] and use_hp_uuid_serial:
             record['serial'] = hp_uuid_serial
 
+    slp = explore = None
     if dump:
-        # Diagnostics only: shown as job warnings so they can be read from the UI.
+        # Diagnostics only (they never set the serial number): does the device
+        # list it over SLP, or show it in its web UI without a login?
+        slp = _query_or_note('SLP', slp_info, format_slp_summary, ip, transport, logger)
+        found = [s.get('serial') for s in (wsd, ricoh, escl, slp) if s] + [record['serial'], hp_uuid_serial]
+        if not any(found):
+            more_info = record.get('more_info', '')
+
+            # Scripts can be large, so its requests get more time than IPP ones.
+            def explore_web_ui(i, _t):
+                return web_explore(i, JavaTransport(connect_ms, max(timeout_ms, 15000)), more_info_path(more_info),
+                                   more_info_bases(more_info), more_starts=('/',))
+            explore = _query_or_note('Web explore', explore_web_ui, format_explore_summary, ip, transport, logger)
+
+        # Shown as job warnings so they can be read from the UI.
         # A failure here never affects the printer CI that is reported.
         try:
-            _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh, explore)
+            _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh, explore,
+                         escl, slp)
         except CATCHABLE:
             logger.debugException('IPP attribute dump failed for %s' % ip)
 

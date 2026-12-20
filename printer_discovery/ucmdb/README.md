@@ -81,7 +81,9 @@ differently, the step is the same.
    | `dumpAttributes` | `false` | `true` also asks each printer for **all** its IPP attributes and shows them as job warnings (diagnostics, see below) |
    | `useHpUuidSerial` | `false` | `true` takes the serial number from an HP `printer-uuid` when the device ID has none (see below) |
    | `useWsd` | `false` | `true` asks the printer's own WSD metadata for its serial number when the device ID has none (see below) |
+   | `useWsdDirect` | `false` | with `useWsd`, `true` also asks the WSD metadata address Canon devices use (`http://<ip>:80/wsd/mex`) when nothing answers the WS-Discovery probe (see below) |
    | `useRicohWeb` | `false` | `true` reads a Ricoh printer's Machine ID (serial number) from the web pages it shows to guests, when the device ID and WSD have none (see below) |
+   | `useEscl` | `false` | `true` reads the serial number from an MFP's eSCL (AirScan) scanner capabilities when the sources above have none (see below) |
 
 4. **Adapter Configuration** tab: during the pilot, set **Create communication
    logs** to *Always* (or *On failure*), so you can see each run from the UI.
@@ -140,10 +142,10 @@ adjust the script.
 
 The job takes the serial number from the `SN:` field of the printer's IEEE 1284
 device ID. Many vendors leave it out, so `serial_number` can stay empty.
-In the pilot, the Canon and Ricoh models didn't expose it anywhere in IPP. Three other
+In the pilot, the Canon and Ricoh models didn't expose it anywhere in IPP. Four other
 credential-free sources are built in, all off by default, plus a diagnostics
 mode to check them first. When several sources have a value, the order is:
-device ID, then WSD, then the Ricoh web pages, then the HP UUID.
+device ID, then WSD, then the Ricoh web pages, then eSCL, then the HP UUID.
 
 **`dumpAttributes=true`**: after a printer is found, the job sends a second
 IPP request for *all* attributes and reports them as job **warnings**, which
@@ -152,10 +154,32 @@ media lists are left out. Attributes whose name suggests a serial number
 (`serial`, `sn`, `device-id`, `uuid`) come first. Each warning starts with
 `IPP dump <ip> (<model>) device-id serial=..., WSD serial=..., HP uuid serial candidate=...`.
 The first part also has a `WSD: ...` line with what the printer's WSD metadata
-says (see `useWsd`), even when `useWsd` is off. For Ricoh printers it also has a
-`RICOH WEB: ...` line (see `useRicohWeb`). Long dumps are split into
-`[part n/m]` warnings. The dump never changes the CI that is reported, and
-if a request fails you only get a warning saying so.
+says (see `useWsd`; the dump also asks the address in `useWsdDirect` when
+nothing answers the probe), even when `useWsd` is off. For Ricoh printers it
+also has a `RICOH WEB: ...` line (see `useRicohWeb`), and for every printer an
+`ESCL: ...` line (see `useEscl`). Then come an `SLP:` part and, for printers
+that no source gave a serial number, `WEB EXPLORE` parts (both below). Long
+dumps are split into `[part n/m]` warnings. The dump never changes the CI that
+is reported, and if a request fails you only get a warning saying so.
+
+- **`SLP:`** what the printer's *Service Location Protocol* agent (UDP 427)
+  announces: its service types and their attributes, and a `serial-like
+  attribute` if one is named like a serial number. Canon's *Multicast
+  Discovery* setting answers SLP. Unicast, read-only, no credentials; scope
+  `DEFAULT`. This only shows in the dump and never sets the serial number.
+- **`WEB EXPLORE`** what the printer's own web UI shows without a login. The
+  job reads the page IPP `printer-more-info` points at (e.g. `/index.html` on
+  a Ricoh M 320F, `/airprint.html` on a Canon D1600) and the root page `/`,
+  then, breadth first, the pages, scripts and status/info data they reference
+  (at most 14 requests, two links deep, one language per page,
+  machine/serial pages first). It lists serial number / Machine ID candidates,
+  where a *Machine ID* / *Serial number* label appears, what each request
+  returned and what it left alone. It only sends GET requests to the printer
+  itself and never requests form targets, images, styles, script libraries or
+  anything whose name suggests a change (reset, save, set, print, job...).
+  Where the device itself sends a browser to its login form (e.g. a Canon's
+  Remote UI), it reads that form page and stops there: it never sends the
+  form or logs in.
 
 Use it only on a handful of printers per vendor (add their IPs as manual
 trigger CIs), then turn it off again: it produces several warnings per
@@ -187,10 +211,28 @@ Like IPP, this is read-only and needs no credentials. Notes:
   still reported, just without a serial number.
 - A printer that doesn't answer adds up to two `connectTimeoutMs` waits to
   its run.
+- **`useWsdDirect=true`** (with `useWsd=true`): some printers serve their WSD
+  metadata over HTTP but don't answer the probe, e.g. a Canon whose
+  *Multicast Discovery* is turned off. For those, the job sends the same Get
+  straight to `http://<ip>:80/wsd/mex`, the address Canon devices named in
+  their answers, with the IPP `printer-uuid` and then the URL as target. The
+  dump always does this and shows it as `asked directly (no WS-Discovery
+  answer)`; only with this parameter on does the serial number found there
+  go into the CI.
 
 Check the `WSD:` lines with `dumpAttributes=true` on a few printers per
 vendor first, and compare `SerialNumber` with the device labels. Some devices
 put a MAC address or another ID there.
+
+**`useEscl=true`**: multifunction printers that support AirScan / Mopria scan
+(*eSCL*) describe their scanner to any scan client (macOS, Android, Linux)
+with one GET of `/eSCL/ScannerCapabilities`, no login. Many include the
+device's serial number (`pwg:SerialNumber`). The job reads it over HTTP on
+port 80, or HTTPS on 443 when port 80 doesn't answer or redirects there, for
+printers the sources above gave no serial number. Printers without a scanner,
+or older ones without eSCL, answer 404 (the `ESCL:` dump line says so) and
+are reported without a serial number. Compare a few `ESCL:` lines with the
+device labels before switching it on.
 
 **`useRicohWeb=true`**: Ricoh's built-in web interface, *Web Image Monitor*,
 shows the serial number as **Machine ID** under *Status/Information → Device
@@ -222,17 +264,9 @@ else. Notes:
   404) and have their own web UI, which their IPP `printer-more-info` points
   at (`http://<ip>/index.html`, which leads to `index.asp`, `main.asp` and its
   Status / Counter / Machine Information tabs). When none of the pages above
-  shows a Machine ID, the dump adds `RICOH EXPLORE` parts: the job reads that
-  start page and, breadth first, the pages, scripts and status/info data they
-  reference (at most 14 requests, two links deep, one language per page,
-  Machine/serial pages first), and lists Machine ID candidates, where the
-  Machine ID / serial label appears, what each request returned and what it
-  left alone. It only sends GET requests to the printer itself, and never
-  requests form targets, images, styles, script libraries or anything whose
-  name suggests a change (reset, save, set, login, print, job...). This runs
-  only with `dumpAttributes=true` and never sets the serial number; once the
-  dump shows where another model keeps its Machine ID, that page can be added
-  to the list above.
+  shows a Machine ID, the dump's `WEB EXPLORE` parts (see *dumpAttributes*)
+  show where that UI keeps it; once they do for another model, that page can
+  be added to the list above.
 
 ## MAC address from printer-uuid
 
@@ -270,7 +304,11 @@ On any machine with Java (no UCMDB needed):
 ```bash
 java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 [631] [--tls] [--path /extra]
 java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --wsd     # WSD metadata only
+java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --wsd 3702 --direct 80   # also /wsd/mex directly
 java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --ricoh-web   # Ricoh Machine ID only
+java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --escl        # eSCL scanner capabilities
+java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --slp         # SLP types and attributes
+java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --web-explore --path /airprint.html
 ```
 
 The repo's tests (`python -m unittest discover -s printer_discovery/tests -t .`)
