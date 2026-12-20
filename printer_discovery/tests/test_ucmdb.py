@@ -268,6 +268,22 @@ class JythonTransportTests(unittest.IsolatedAsyncioTestCase):
         got = json.loads(out.decode().strip().splitlines()[-1])
         self.assertEqual(got["record"], py[0].record.to_row())
 
+    async def test_closed_port_is_not_a_script_failure(self):
+        # Regression: under Jython 'except Exception' does not catch Java's
+        # ConnectException/SocketTimeoutException, so every IP without tcp/631
+        # open failed the job with "Failed executing script".
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+        s.close()
+        proc = await asyncio.create_subprocess_exec(
+            JAVA, "-jar", JYTHON_JAR, os.path.join(UCMDB_DIR, "jython_probe.py"), "127.0.0.1", str(closed_port),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(), 180)
+        self.assertEqual(proc.returncode, 0, err.decode())
+        got = json.loads(out.decode().strip().splitlines()[-1])
+        self.assertEqual(got, {"record": None, "open_ports": [], "note": "no IPP port open"})
+
 
 class RecordTests(unittest.TestCase):
     def test_missing_color_is_blank_not_no(self):

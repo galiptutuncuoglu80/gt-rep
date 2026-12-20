@@ -35,7 +35,18 @@ Adapter parameters (all optional):
 """
 import struct
 
-DEFAULT_PATHS = ['/ipp/print', '/ipp', '/', '/ipp/printer', '/printer']
+try:
+    # On the probe (Jython 2.7) Java exceptions such as
+    # java.net.SocketTimeoutException or ConnectException are NOT caught by
+    # 'except Exception' (nor BaseException), so every handler below uses
+    # CATCHABLE. Without it, each IP with tcp/631 closed failed the whole job
+    # run with "Failed executing script".
+    from java.lang import Throwable as _JavaThrowable
+    CATCHABLE = (Exception, _JavaThrowable)
+except ImportError:  # CPython (unit tests)
+    CATCHABLE = (Exception,)
+
+DEFAULT_PATHS =['/ipp/print', '/ipp', '/', '/ipp/printer', '/printer']
 
 # Attributes useful for inventory. Printers silently ignore ones they lack.
 DEFAULT_ATTRIBUTES = [
@@ -368,7 +379,7 @@ def probe_host(ip, transport, port=631, use_tls=False, paths=None):
                     notes.append('%s:%d TLS required' % (scheme, p))
                     break
                 continue  # 404/400 etc.: try next path
-            except Exception:
+            except CATCHABLE:
                 notes.append('%s:%d not IPP' % (scheme, p))
                 break  # this port/scheme doesn't speak IPP; don't hammer it
             if status < 0x0100:
@@ -515,11 +526,11 @@ class JavaTransport:
     def port_open(self, ip, port):
         try:
             s = self._connect(ip, port)
-        except Exception:
+        except CATCHABLE:
             return False
         try:
             s.close()
-        except Exception:
+        except CATCHABLE:
             pass
         return True
 
@@ -557,7 +568,7 @@ class JavaTransport:
         finally:
             try:
                 sock.close()
-            except Exception:
+            except CATCHABLE:
                 pass
 
 
@@ -593,7 +604,7 @@ def _trust_all_socket_factory():
 def _param(Framework, name, default):
     try:
         v = Framework.getParameter(name)
-    except Exception:
+    except CATCHABLE:
         v = None
     if v is None or ('%s' % v).strip() == '':
         return default
@@ -630,7 +641,7 @@ def build_oshv(record, ci_type, report_endpoint, report_mac=True):
         host.setStringAttribute('description', ' | '.join(desc))
     try:
         host.setListAttribute('node_role', ['printer'])
-    except Exception:
+    except CATCHABLE:
         pass
     oshv.add(host)
 
@@ -645,7 +656,7 @@ def build_oshv(record, ci_type, report_endpoint, report_mac=True):
             iface = modeling.createInterfaceOSH(mac, host)
             if iface is not None:
                 oshv.add(iface)
-        except Exception:
+        except CATCHABLE:
             import logger
             logger.debugException('Could not report interface %s for %s' % (mac, ip))
     if report_endpoint:
@@ -672,7 +683,7 @@ def DiscoveryMain(Framework):
 
     try:
         record, _attrs, open_ports, note = probe_host(ip, transport, port, use_tls, DEFAULT_PATHS + extra)
-    except Exception as e:
+    except CATCHABLE as e:
         logger.debugException('IPP probe failed for %s' % ip)
         Framework.reportWarning('IPP probe failed: %s' % e)
         return ObjectStateHolderVector()
@@ -699,7 +710,7 @@ def DiscoveryMain(Framework):
         try:
             all_attrs = fetch_all_attributes(ip, transport, record['port'], record['scheme'], record['path'])
             chunks = format_attribute_dump(all_attrs)
-        except Exception as e:
+        except CATCHABLE as e:
             logger.debugException('IPP attribute dump failed for %s' % ip)
             chunks = ['request for all attributes failed: %s' % e]
         for i, chunk in enumerate(chunks):
