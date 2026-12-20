@@ -37,6 +37,11 @@ Adapter parameters (all optional):
                      over HTTP) for its serial number when the device ID has
                      none (see wsd_info); default false. With dumpAttributes
                      on, the WSD answer is also shown in the dump.
+  useRicohWeb        'true' to read a Ricoh printer's Machine ID (its serial
+                     number) from the Web Image Monitor pages it shows to
+                     guests, when the device ID and WSD have none (see
+                     ricoh_web_info); default false. With dumpAttributes on,
+                     the outcome is also shown in the dump.
 """
 import re
 import struct
@@ -77,9 +82,10 @@ class IppError(Exception):
 
 
 class HttpStatusError(Exception):
-    def __init__(self, status):
+    def __init__(self, status, location=''):
         Exception.__init__(self, 'HTTP %d' % status)
         self.status = status
+        self.location = location  # Location header of a redirect
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +288,14 @@ def build_http_request(ip, port, path, payload, content_type='application/ipp'):
     return head.encode('ascii') + payload
 
 
+def build_http_get(ip, port, path, headers=()):
+    host = ip if port in (80, 443) else '%s:%d' % (ip, port)
+    head = 'GET %s HTTP/1.1\r\nHost: %s\r\n' % (path, host)
+    for name, value in headers:
+        head += '%s: %s\r\n' % (name, value)
+    return (head + 'Connection: close\r\n\r\n').encode('ascii')
+
+
 def _split_head(data):
     i = data.find(b'\r\n\r\n')
     if i < 0:
@@ -318,9 +332,9 @@ def parse_http_response(data):
         status = int(parts[1])
     except (IndexError, ValueError):
         raise IppError('not an HTTP response')
-    if status != 200:
-        raise HttpStatusError(status)
     start, headers = rest
+    if status != 200:
+        raise HttpStatusError(status, headers.get('location', ''))
     body = data[start:]
     if headers.get('transfer-encoding', '').lower() == 'chunked':
         out = bytearray()
@@ -775,6 +789,140 @@ def format_wsd_summary(wsd):
     return 'WSD: %s' % (', '.join(parts) if parts else 'no data')
 
 
+# ---------------------------------------------------------------------------
+# Ricoh Web Image Monitor: serial number ("Machine ID") from the guest
+# status pages (pure Python 2/3; transport injected)
+# ---------------------------------------------------------------------------
+
+RICOH_WEB_PATHS = (
+    '/web/guest/en/websys/status/configuration.cgi',         # Status/Information > Device Info
+    '/web/guest/en/websys/status/getUnificationCounter.cgi',  # Counter page, also shows the Machine ID
+    '/web/guest/en/websys/webArch/topPage.cgi',               # top page ("Machine Information" on some models)
+)
+RICOH_WEB_BASES = (('http', 80), ('https', 443))
+_RICOH_ID_LABELS = ('machine id', 'serial number', 'serial no.', 'serial no', 'machine serial number',
+                    'serial number of machine')
+_RICOH_HEADERS = (('Cookie', 'cookieOnOffChecker=on'),  # Web Image Monitor checks that cookies work
+                  ('User-Agent', 'Mozilla/5.0 (compatible; printer-discovery)'),
+                  ('Accept', 'text/html'))
+_REDIRECTS = (301, 302, 303, 307, 308)
+_ID_VALUE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{4,31}$')
+_HTML_DROP_RE = re.compile(r'(?is)<(script|style)\b.*?</\1\s*>|<!--.*?-->')
+_TAG_RE = re.compile(r'<[^>]*>')
+
+
+def is_ricoh(record):
+    return 'RICOH' in ('%s %s' % (record.get('manufacturer', ''), record.get('make_model', ''))).upper()
+
+
+def html_text_tokens(html):
+    """The visible text pieces of an HTML page, in order (tags, scripts and comments dropped)."""
+    tokens = []
+    for piece in _TAG_RE.split(_HTML_DROP_RE.sub(' ', html)):
+        text = ' '.join(_xml_unescape(piece.replace('&nbsp;', ' ')).split())
+        if text:
+            tokens.append(text)
+    return tokens
+
+
+def labeled_value(tokens, labels):
+    """
+    The ID printed next to one of the labels, e.g. 'Machine ID' ':' 'E174M500123'
+    in separate table cells or 'Machine ID: E174M500123' in one; '' when the
+    label is missing or what follows it doesn't look like an ID.
+    """
+    for i, token in enumerate(tokens):
+        name, _sep, rest = token.partition(':')
+        if name.strip().lower() not in labels:
+            continue
+        candidates = [rest.strip()] + [t.strip(' :') for t in tokens[i + 1:i + 3]]
+        for value in candidates:
+            if value:
+                return value if _ID_VALUE_RE.match(value) else ''
+    return ''
+
+
+def _page_hint(tokens, limit=300):
+    """Short text of a page without an ID, for the dump: what follows 'serial'/'machine', else the start."""
+    hints = []
+    for i, token in enumerate(tokens):
+        if 'serial' in token.lower() or 'machine' in token.lower():
+            hints.append(' '.join(tokens[i:i + 3]))
+            if len(hints) == 5:
+                break
+    return (' | '.join(hints or tokens))[:limit]
+
+
+def _http_get_text(ip, transport, scheme, port, path):
+    """(status, redirect location, decoded body); body is '' unless status is 200."""
+    request = build_http_get(ip, port, path, _RICOH_HEADERS)
+    try:
+        body = parse_http_response(transport.exchange(ip, port, scheme == 'https', request))
+    except HttpStatusError as e:
+        return e.status, e.location, ''
+    return 200, '', _decode_text(body)
+
+
+def ricoh_web_info(ip, transport, paths=RICOH_WEB_PATHS, bases=RICOH_WEB_BASES):
+    """
+    Reads the Machine ID (the serial number) from the Web Image Monitor pages
+    a Ricoh printer shows to guests, read-only and without logging in.
+    Tries HTTP first, then HTTPS when port 80 doesn't answer or redirects.
+
+    Returns a dict: serial, url (page it came from), note (why there is
+    none) and pages ([(url, outcome)], for the dump).
+    """
+    info = {'serial': '', 'url': '', 'note': '', 'pages': []}
+    skip = set()
+    for path in paths:
+        for scheme, port in bases:
+            if (scheme, port) in skip:
+                continue
+            url = '%s://%s:%d%s' % (scheme, ip, port, path)
+            try:
+                status, location, text = _http_get_text(ip, transport, scheme, port, path)
+            except CATCHABLE as e:
+                skip.add((scheme, port))  # not answering: don't ask it again for the next pages
+                info['pages'].append((url, 'no answer: %s' % _error_text(e)[:100]))
+                continue
+            if status in _REDIRECTS and scheme == 'http' and location.lower().startswith('https:'):
+                skip.add((scheme, port))
+                info['pages'].append((url, 'redirects to HTTPS'))
+                continue
+            if status != 200:
+                info['pages'].append((url, 'HTTP %d%s' % (status, ' -> %s' % location[:120] if location else '')))
+                break  # the same page over HTTPS would answer the same
+            tokens = html_text_tokens(text)
+            # 'Machine ID' wins over other serial labels (an option's serial number, say)
+            value = labeled_value(tokens, _RICOH_ID_LABELS[:1]) or labeled_value(tokens, _RICOH_ID_LABELS)
+            serial = usable_serial(value)
+            if serial:
+                info.update(serial=serial, url=url)
+                info['pages'].append((url, 'Machine ID %s' % serial))
+                return info
+            hint = _page_hint(tokens) or 'none; HTML: %s' % ' '.join(text.split())[:200]  # e.g. a script redirect
+            info['pages'].append((url, 'HTTP 200, %s; page text: %s' % (
+                'placeholder ID "%s" ignored' % value if value else 'no Machine ID', hint)))
+            break
+    if any(outcome.startswith('HTTP 200') for _url, outcome in info['pages']):
+        info['note'] = 'no Machine ID on the guest pages'
+    elif any(outcome.startswith('HTTP') for _url, outcome in info['pages']):
+        info['note'] = 'guest pages not available (see pages)'
+    else:
+        info['note'] = 'web server not reachable'
+    return info
+
+
+def format_ricoh_summary(info, limit=1500):
+    """One line for the attribute dump."""
+    if not info:
+        return 'RICOH WEB: not queried'
+    if info.get('serial'):
+        return 'RICOH WEB: Machine ID=%s, page=%s' % (info['serial'], info.get('url', ''))
+    pages = '; '.join('%s: %s' % (url, outcome) for url, outcome in info.get('pages', []))
+    return ('RICOH WEB: note: %s%s' % (info.get('note', ''), ' [%s]' % pages if pages else ''))[:limit]
+
+
 class JavaTransport:
     """Java socket transport used on the probe (Jython)."""
 
@@ -909,22 +1057,22 @@ def _error_text(e):
     return e.__class__.__name__
 
 
-def _wsd_or_note(ip, transport, logger):
-    """wsd_info() that never raises: a failure comes back as the note."""
+def _query_or_note(what, query, summary, ip, transport, logger):
+    """query(ip, transport) that never raises: a failure comes back as the note."""
     try:
-        wsd = wsd_info(ip, transport)
+        result = query(ip, transport)
     except CATCHABLE as e:
-        logger.debugException('WSD query failed for %s' % ip)
-        return {'serial': '', 'note': 'WSD query failed: %s' % _error_text(e)}
+        logger.debugException('%s query failed for %s' % (what, ip))
+        return {'serial': '', 'note': '%s query failed: %s' % (what, _error_text(e))}
     try:
-        logger.debug('WSD for %s: %s' % (ip, format_wsd_summary(wsd)))
+        logger.debug('%s for %s: %s' % (what, ip, summary(result)))
     except CATCHABLE:
         pass
-    return wsd
+    return result
 
 
-def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial):
-    """dumpAttributes: every IPP attribute plus the WSD answer, as job warnings."""
+def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh=None):
+    """dumpAttributes: every IPP attribute plus the WSD (and Ricoh web) answers, as job warnings."""
     header = 'IPP dump %s (%s) device-id serial=%s, WSD serial=%s, HP uuid serial candidate=%s, uuid MAC=%s' % (
         ip, record['make_model'] or '?', ipp_serial or '-', (wsd or {}).get('serial') or '-',
         hp_uuid_serial or '-', mac_from_uuid(record['uuid'], record) or '-')
@@ -934,7 +1082,10 @@ def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_u
     except CATCHABLE as e:
         logger.debugException('IPP attribute dump failed for %s' % ip)
         chunks = ['request for all attributes failed: %s' % _error_text(e)]
-    chunks = [format_wsd_summary(wsd) + ('\n' + chunks[0] if chunks else '')] + chunks[1:]
+    summary = format_wsd_summary(wsd)
+    if ricoh is not None:
+        summary += '\n' + format_ricoh_summary(ricoh)
+    chunks = [summary + ('\n' + chunks[0] if chunks else '')] + chunks[1:]
     for i, chunk in enumerate(chunks):
         Framework.reportWarning('%s [part %d/%d]\n%s' % (header, i + 1, len(chunks), chunk))
 
@@ -1009,6 +1160,7 @@ def DiscoveryMain(Framework):
     dump = _param(Framework, 'dumpAttributes', 'false').lower() == 'true'
     use_hp_uuid_serial = _param(Framework, 'useHpUuidSerial', 'false').lower() == 'true'
     use_wsd = _param(Framework, 'useWsd', 'false').lower() == 'true'
+    use_ricoh_web = _param(Framework, 'useRicohWeb', 'false').lower() == 'true'
 
     try:
         record, _attrs, open_ports, note = probe_host(ip, transport, port, use_tls, DEFAULT_PATHS + extra)
@@ -1025,13 +1177,20 @@ def DiscoveryMain(Framework):
         return ObjectStateHolderVector()
 
     # Serial number sources, in order: IPP device ID, the device's WSD
-    # metadata (useWsd), the HP printer-uuid (useHpUuidSerial).
+    # metadata (useWsd), a Ricoh's web pages (useRicohWeb), the HP
+    # printer-uuid (useHpUuidSerial).
     ipp_serial = record['serial']
     wsd = None
     if dump or (use_wsd and not record['serial']):
-        wsd = _wsd_or_note(ip, transport, logger)
+        wsd = _query_or_note('WSD', wsd_info, format_wsd_summary, ip, transport, logger)
         if use_wsd and wsd.get('serial') and not record['serial']:
             record['serial'] = wsd['serial']
+
+    ricoh = None
+    if is_ricoh(record) and (dump or (use_ricoh_web and not record['serial'])):
+        ricoh = _query_or_note('Ricoh web', ricoh_web_info, format_ricoh_summary, ip, transport, logger)
+        if use_ricoh_web and ricoh.get('serial') and not record['serial']:
+            record['serial'] = ricoh['serial']
 
     hp_uuid_serial = ''
     if is_hp(record):
@@ -1043,7 +1202,7 @@ def DiscoveryMain(Framework):
         # Diagnostics only: shown as job warnings so they can be read from the UI.
         # A failure here never affects the printer CI that is reported.
         try:
-            _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial)
+            _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh)
         except CATCHABLE:
             logger.debugException('IPP attribute dump failed for %s' % ip)
 

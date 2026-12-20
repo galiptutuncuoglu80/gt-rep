@@ -81,6 +81,7 @@ differently, the step is the same.
    | `dumpAttributes` | `false` | `true` also asks each printer for **all** its IPP attributes and shows them as job warnings (diagnostics, see below) |
    | `useHpUuidSerial` | `false` | `true` takes the serial number from an HP `printer-uuid` when the device ID has none (see below) |
    | `useWsd` | `false` | `true` asks the printer's own WSD metadata for its serial number when the device ID has none (see below) |
+   | `useRicohWeb` | `false` | `true` reads a Ricoh printer's Machine ID (serial number) from the web pages it shows to guests, when the device ID and WSD have none (see below) |
 
 4. **Adapter Configuration** tab: during the pilot, set **Create communication
    logs** to *Always* (or *On failure*), so you can see each run from the UI.
@@ -139,10 +140,10 @@ adjust the script.
 
 The job takes the serial number from the `SN:` field of the printer's IEEE 1284
 device ID. Many vendors leave it out, so `serial_number` can stay empty.
-In the pilot, the Canon and Ricoh models didn't expose it anywhere in IPP. Two other
-credential-free sources are built in, both off by default, plus a diagnostics
+In the pilot, the Canon and Ricoh models didn't expose it anywhere in IPP. Three other
+credential-free sources are built in, all off by default, plus a diagnostics
 mode to check them first. When several sources have a value, the order is:
-device ID, then WSD, then the HP UUID.
+device ID, then WSD, then the Ricoh web pages, then the HP UUID.
 
 **`dumpAttributes=true`**: after a printer is found, the job sends a second
 IPP request for *all* attributes and reports them as job **warnings**, which
@@ -151,7 +152,8 @@ media lists are left out. Attributes whose name suggests a serial number
 (`serial`, `sn`, `device-id`, `uuid`) come first. Each warning starts with
 `IPP dump <ip> (<model>) device-id serial=..., WSD serial=..., HP uuid serial candidate=...`.
 The first part also has a `WSD: ...` line with what the printer's WSD metadata
-says (see `useWsd`), even when `useWsd` is off. Long dumps are split into
+says (see `useWsd`), even when `useWsd` is off. For Ricoh printers it also has a
+`RICOH WEB: ...` line (see `useRicohWeb`). Long dumps are split into
 `[part n/m]` warnings. The dump never changes the CI that is reported, and
 if a request fails you only get a warning saying so.
 
@@ -190,6 +192,30 @@ Check the `WSD:` lines with `dumpAttributes=true` on a few printers per
 vendor first, and compare `SerialNumber` with the device labels. Some devices
 put a MAC address or another ID there.
 
+**`useRicohWeb=true`**: Ricoh's built-in web interface, *Web Image Monitor*,
+shows the serial number as **Machine ID** under *Status/Information → Device
+Info*, and on some models on the counter page. These pages sit under the
+interface's guest path and normally need no login. For printers whose IPP
+manufacturer is Ricoh, the job reads them with plain HTTP GET requests:
+
+- `/web/guest/en/websys/status/configuration.cgi` (Device Info)
+- `/web/guest/en/websys/status/getUnificationCounter.cgi` (counter)
+- `/web/guest/en/websys/webArch/topPage.cgi` (top page)
+
+It stops at the first page that shows a Machine ID. It uses HTTP on port 80,
+and HTTPS on 443 when port 80 doesn't answer or redirects there. It sends the
+`cookieOnOffChecker=on` cookie that the interface sets in browsers, and nothing
+else. Notes:
+
+- Only Ricoh printers are asked, and only when neither the device ID nor WSD
+  gave a serial number.
+- If an administrator has closed guest access, the pages redirect to a login
+  form. The dump shows it (`HTTP 302 -> .../authForm.cgi`), and the printer is
+  reported without a serial number. The job never logs in.
+- With `dumpAttributes=true`, the `RICOH WEB:` line shows what each page
+  returned, including a short piece of its text when there is no Machine ID,
+  so the page list can be adjusted for other firmware.
+
 ## MAC address from printer-uuid
 
 Some printers build their IPP `printer-uuid` from their MAC address, and the
@@ -226,6 +252,7 @@ On any machine with Java (no UCMDB needed):
 ```bash
 java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 [631] [--tls] [--path /extra]
 java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --wsd     # WSD metadata only
+java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --ricoh-web   # Ricoh Machine ID only
 ```
 
 The repo's tests (`python -m unittest discover -s printer_discovery/tests -t .`)
