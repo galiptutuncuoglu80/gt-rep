@@ -26,6 +26,9 @@ Adapter parameters (all optional):
   dumpAttributes     'true' to also ask the printer for ALL its IPP attributes
                      and show them as job warnings (diagnostics, for finding
                      where a vendor exposes its serial number); default false
+  reportMacFromUuid  'false' to skip reporting an Interface CI with the MAC
+                     address embedded in printer-uuid (see mac_from_uuid);
+                     default true
   useHpUuidSerial    'true' to take the serial number from an HP printer-uuid
                      when the device ID has none (see serial_from_hp_uuid);
                      default false until verified against device labels
@@ -414,6 +417,37 @@ def serial_from_hp_uuid(uuid):
     return text
 
 
+def mac_from_uuid(uuid, record):
+    """
+    MAC address embedded in printer-uuid, as 12 uppercase hex digits, or ''.
+
+    - Time-based (version 1) UUIDs end with the device's MAC as their node
+      field; Canon uses a fixed time part plus the MAC.
+    - HP UUIDs that encode the serial number (serial_from_hp_uuid) end
+      with the MAC as well.
+    The node must be a real, globally assigned unicast MAC: locally
+    administered or multicast values (as Ricoh's random nodes are) are
+    rejected, as are all-zero/all-ones values.
+    """
+    hexpart = (uuid or '').lower().replace('urn:uuid:', '').replace('-', '')
+    if len(hexpart) != 32:
+        return ''
+    try:
+        int(hexpart, 16)
+    except ValueError:
+        return ''
+    node = hexpart[20:]
+    version = hexpart[12]
+    if version != '1' and not (is_hp(record) and serial_from_hp_uuid(uuid)):
+        return ''
+    first_octet = int(node[:2], 16)
+    if first_octet & 0x03:  # multicast or locally administered
+        return ''
+    if node in ('000000000000', 'ffffffffffff'):
+        return ''
+    return node.upper()
+
+
 def is_hp(record):
     text = ('%s %s' % (record.get('manufacturer', ''), record.get('make_model', ''))).upper()
     return text.startswith('HP') or ' HP ' in text or 'HEWLETT' in text
@@ -566,7 +600,7 @@ def _param(Framework, name, default):
     return ('%s' % v).strip()
 
 
-def build_oshv(record, ci_type, report_endpoint):
+def build_oshv(record, ci_type, report_endpoint, report_mac=True):
     from appilog.common.system.types.vectors import ObjectStateHolderVector
     import modeling
 
@@ -603,6 +637,17 @@ def build_oshv(record, ci_type, report_endpoint):
     ip_osh = modeling.createIpOSH(ip)
     oshv.add(ip_osh)
     oshv.add(modeling.createLinkOSH('containment', host, ip_osh))
+    mac = mac_from_uuid(record['uuid'], record) if report_mac else ''
+    if mac:
+        # The MAC lets UCMDB match this printer with CIs other sources (e.g.
+        # NetBrain) reported. A failure here must not drop the printer itself.
+        try:
+            iface = modeling.createInterfaceOSH(mac, host)
+            if iface is not None:
+                oshv.add(iface)
+        except Exception:
+            import logger
+            logger.debugException('Could not report interface %s for %s' % (mac, ip))
     if report_endpoint:
         oshv.add(modeling.createServiceAddressOsh(host, ip, record['port'],
                                                   modeling.SERVICEADDRESS_TYPE_TCP, record['scheme']))
@@ -621,6 +666,7 @@ def DiscoveryMain(Framework):
                               int(_param(Framework, 'timeoutMs', '5000')))
     ci_type = _param(Framework, 'printerCiType', 'netprinter')
     report_endpoint = _param(Framework, 'reportServiceEndpoint', 'true').lower() != 'false'
+    report_mac = _param(Framework, 'reportMacFromUuid', 'true').lower() != 'false'
     dump = _param(Framework, 'dumpAttributes', 'false').lower() == 'true'
     use_hp_uuid_serial = _param(Framework, 'useHpUuidSerial', 'false').lower() == 'true'
 
@@ -647,8 +693,9 @@ def DiscoveryMain(Framework):
     if dump:
         # Diagnostics only: shown as job warnings so they can be read from the UI.
         # A failure here never affects the printer CI that is reported.
-        header = 'IPP dump %s (%s) device-id serial=%s, HP uuid serial candidate=%s' % (
-            ip, record['make_model'] or '?', record['serial'] or '-', hp_uuid_serial or '-')
+        header = 'IPP dump %s (%s) device-id serial=%s, HP uuid serial candidate=%s, uuid MAC=%s' % (
+            ip, record['make_model'] or '?', record['serial'] or '-', hp_uuid_serial or '-',
+            mac_from_uuid(record['uuid'], record) or '-')
         try:
             all_attrs = fetch_all_attributes(ip, transport, record['port'], record['scheme'], record['path'])
             chunks = format_attribute_dump(all_attrs)
@@ -660,4 +707,4 @@ def DiscoveryMain(Framework):
 
     logger.info('IPP printer at %s: %s (sn=%s, location=%s)'
                 % (ip, record['make_model'], record['serial'] or '-', record['location']))
-    return build_oshv(record, ci_type, report_endpoint)
+    return build_oshv(record, ci_type, report_endpoint, report_mac)

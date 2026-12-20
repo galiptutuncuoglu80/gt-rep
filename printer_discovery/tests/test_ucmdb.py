@@ -105,6 +105,7 @@ def _install_fake_ucmdb_modules():
     modeling.createHostOSH = lambda ip, cls: FakeOSH(cls, ip=ip)
     modeling.createIpOSH = lambda ip: FakeOSH("ip_address", name=ip)
     modeling.createLinkOSH = lambda cls, a, b: FakeOSH(cls, end1=a, end2=b)
+    modeling.createInterfaceOSH = lambda mac, host: FakeOSH("interface", interface_macaddr=mac, host=host)
     modeling.createServiceAddressOsh = lambda h, ip, port, t, name: FakeOSH(
         "ip_service_endpoint", host=h, ip=ip, port=port, name=name)
     logger = types.ModuleType("logger")
@@ -160,14 +161,15 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         async with server:
             oshv = await asyncio.to_thread(printer_by_ipp.DiscoveryMain, fw)
         types_ = [o.ci_type for o in oshv]
-        self.assertEqual(types_, ["netprinter", "ip_address", "containment", "ip_service_endpoint"])
+        self.assertEqual(types_, ["netprinter", "ip_address", "containment", "interface", "ip_service_endpoint"])
+        self.assertEqual(oshv[3].attrs["interface_macaddr"], "A0B3CC010203")
         host = oshv[0]
         self.assertEqual(host.attrs["discovered_vendor"], "HP")
         self.assertEqual(host.attrs["discovered_model"], "LaserJet MFP M428fdw")
         self.assertEqual(host.attrs["serial_number"], "PHBXX12345")
         self.assertEqual(host.attrs["node_role"], ["printer"])
         self.assertIn("Location: Floor 3 - Fin.", host.attrs["description"])
-        self.assertEqual(oshv[3].attrs["port"], port)
+        self.assertEqual(oshv[4].attrs["port"], port)
         self.assertEqual(fw.warnings, [])
 
     async def test_auth_required_warns_and_reports_nothing(self):
@@ -187,7 +189,7 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(oshv[0].attrs["serial_number"], "PHBXX12345")
         self.assertTrue(fw.warnings)
         self.assertIn("IPP dump 127.0.0.1 (HP LaserJet MFP M428fdw)", fw.warnings[0])
-        self.assertIn("HP uuid serial candidate=VNC3J10688", fw.warnings[0])
+        self.assertIn("HP uuid serial candidate=VNC3J10688, uuid MAC=A0B3CC010203", fw.warnings[0])
         self.assertIn("printer-device-id = MFG:HP", fw.warnings[0])
         self.assertIn("[part 1/", fw.warnings[0])
         self.assertEqual(fp.paths[-1], "/ipp")  # dump reuses the path that answered
@@ -219,6 +221,31 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         })
         oshv, _ = await self._run_with_record(rec, {"useHpUuidSerial": "true"})
         self.assertNotIn("serial_number", oshv[0].attrs)
+
+    async def test_canon_mac_reported_as_interface(self):
+        rec = printer_by_ipp.build_record("10.0.0.7", 631, "ipp", "/ipp/print", "2.0", {
+            "printer-make-and-model": ["Canon imageFORCE 1440 / 1440F"],
+            "printer-uuid": ["urn:uuid:6d4ff0ce-6b11-11d8-8020-6cf2d8000001"],
+        })
+        oshv, _ = await self._run_with_record(rec, {})
+        ifaces = [o for o in oshv if o.ci_type == "interface"]
+        self.assertEqual([i.attrs["interface_macaddr"] for i in ifaces], ["6CF2D8000001"])
+        self.assertIs(ifaces[0].attrs["host"], oshv[0])
+        oshv, _ = await self._run_with_record(rec, {"reportMacFromUuid": "false"})
+        self.assertEqual([o for o in oshv if o.ci_type == "interface"], [])
+
+    async def test_interface_failure_still_reports_printer(self):
+        rec = printer_by_ipp.build_record("10.0.0.8", 631, "ipp", "/ipp/print", "2.0", {
+            "printer-uuid": ["urn:uuid:6d4ff0ce-6b11-11d8-8020-6cf2d8000002"],
+        })
+        modeling = sys.modules["modeling"]
+        orig = modeling.createInterfaceOSH
+        modeling.createInterfaceOSH = lambda *a: 1 / 0
+        try:
+            oshv, _ = await self._run_with_record(rec, {})
+        finally:
+            modeling.createInterfaceOSH = orig
+        self.assertEqual([o.ci_type for o in oshv], ["netprinter", "ip_address", "containment", "ip_service_endpoint"])
 
     def test_closed_port_is_silent(self):
         fw = FakeFramework("127.0.0.1", {"ippPort": "1"})
@@ -295,3 +322,33 @@ class SerialHelperTests(unittest.TestCase):
         self.assertGreater(len(chunks), 5)
         self.assertTrue(all(len(c) <= 1000 for c in chunks))
         self.assertEqual(sum(len(c.splitlines()) for c in chunks), 100)
+
+
+class MacFromUuidTests(unittest.TestCase):
+    CANON = {"manufacturer": "", "make_model": "Canon imageFORCE 4145"}
+    RICOH = {"manufacturer": "", "make_model": "RICOH IM 430 PS3"}
+    HP = {"manufacturer": "", "make_model": "HP LaserJet 200 color M251nw"}
+
+    def test_canon_time_based_uuid_gives_mac(self):
+        self.assertEqual(printer_by_ipp.mac_from_uuid(
+            "urn:uuid:6d4ff0ce-6b11-11d8-8020-6cf2d8000001", self.CANON), "6CF2D8000001")
+        self.assertEqual(printer_by_ipp.mac_from_uuid(
+            "urn:uuid:6d4ff0ce-6b11-11d8-8020-80030d000001", self.CANON), "80030D000001")
+
+    def test_ricoh_random_node_is_rejected(self):
+        # Version 1, but the node is locally administered (first octet 0xe2).
+        self.assertEqual(printer_by_ipp.mac_from_uuid(
+            "urn:uuid:aa8ba0d2-eda5-11ee-8290-e21eed000001", self.RICOH), "")
+
+    def test_name_based_and_random_uuids_are_rejected(self):
+        for u in ("urn:uuid:e078a538-605f-3a8b-7777-35cafc000001",   # version 3
+                  "urn:uuid:f14c069f-bf5c-4d98-80ca-8bba66000001",   # version 4
+                  "urn:uuid:6d4ff0ce-6b11-11d8-8020-010000000001",   # multicast bit
+                  "urn:uuid:6d4ff0ce-6b11-11d8-8020-000000000000",
+                  "garbage", "", None):
+            self.assertEqual(printer_by_ipp.mac_from_uuid(u, self.CANON), "", u)
+
+    def test_hp_serial_uuid_gives_mac_only_for_hp(self):
+        u = "urn:uuid:564e4233-4234-3130-3237-1458d0000001"
+        self.assertEqual(printer_by_ipp.mac_from_uuid(u, self.HP), "1458D0000001")
+        self.assertEqual(printer_by_ipp.mac_from_uuid(u, self.CANON), "")

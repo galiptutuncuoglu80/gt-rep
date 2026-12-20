@@ -18,6 +18,7 @@ answers as a printer, the job reports:
 | printer Node (CI type from `printerCiType`, default `netprinter`) | `discovered_vendor`, `discovered_model`, `serial_number`, `discovered_os_version` (firmware), `description` (make/model, IPP name, location, UUID), `node_role = printer` |
 | IpAddress, linked to the Node by *containment* | |
 | IpServiceEndpoint tcp/631 (`ipp` or `ipps`) | can be turned off with `reportServiceEndpoint=false` |
+| Interface with the MAC address, when `printer-uuid` contains one | helps UCMDB match the printer with CIs from other sources such as NetBrain; can be turned off with `reportMacFromUuid=false` |
 
 It never prints, changes anything or uses credentials. Hosts with nothing on 631
 finish silently. Only things an operator can act on appear as job warnings
@@ -62,7 +63,7 @@ differently, the step is the same.
    - **Required Protocols:** *none* (this is what makes it credential-free)
    - **Triggered CI data:** add `ip_address` = `${SOURCE.name}`
    - **Discovered CITs:** your printer CI type (e.g. `netprinter`),
-     `ip_address`, `containment`, `ip_service_endpoint`, `composition`
+     `ip_address`, `containment`, `ip_service_endpoint`, `interface`, `composition`
    - **Used Scripts:** `printer_by_ipp.py`
    - **Global Configuration Files:** none needed
 3. **Adapter Parameters.** All are optional; add any you want to change:
@@ -76,6 +77,7 @@ differently, the step is the same.
    | `connectTimeoutMs` | `1500` | TCP connect timeout |
    | `timeoutMs` | `5000` | per-request timeout |
    | `reportServiceEndpoint` | `true` | `false` reports no tcp/631 endpoint CI |
+   | `reportMacFromUuid` | `true` | `false` skips the Interface CI with the MAC address taken from `printer-uuid` (see below) |
    | `dumpAttributes` | `false` | `true` also asks each printer for **all** its IPP attributes and shows them as job warnings (diagnostics, see below) |
    | `useHpUuidSerial` | `false` | `true` takes the serial number from an HP `printer-uuid` when the device ID has none (see below) |
 
@@ -161,6 +163,26 @@ accepted, and only for HP. **Before switching it on, compare the
 `HP uuid serial candidate` in a few dumps with the serial number on the
 devices' labels.** A wrong serial number is worse than none, because UCMDB
 may use it to match CIs.
+
+## MAC address from printer-uuid
+
+Some printers build their IPP `printer-uuid` from their MAC address, and the
+job reports that MAC as an Interface CI of the printer:
+
+- **Time-based (version 1) UUIDs** end with the MAC. For example, Canon
+  imageFORCE models use a fixed `6d4ff0ce-6b11-11d8-8020-` followed by the
+  MAC. Their `6C:F2:D8` prefix is registered to CANON INC.
+- **HP UUIDs that encode the serial number** end with the MAC as well (e.g.
+  `…-1458d040ca52`, where `14:58:D0` is registered to Hewlett Packard).
+
+Values that aren't a real, globally assigned MAC are rejected. This covers
+Ricoh's time-based UUIDs (random node, multicast or locally administered
+bit set) and name-based or random UUIDs (versions 3 and 4, e.g. Canon
+imageFORCE 4145 / C3126). Those printers just get no Interface CI.
+
+If the Interface CI can't be created, the printer is still reported. Set
+`reportMacFromUuid=false` to turn this off. Before relying on it, check one or
+two MACs against NetBrain or the switch ARP/MAC table.
 
 ## Warnings you may see
 
