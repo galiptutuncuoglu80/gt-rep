@@ -80,6 +80,7 @@ differently, the step is the same.
    | `reportMacFromUuid` | `true` | `false` skips the Interface CI with the MAC address taken from `printer-uuid` (see below) |
    | `dumpAttributes` | `false` | `true` also asks each printer for **all** its IPP attributes and shows them as job warnings (diagnostics, see below) |
    | `useHpUuidSerial` | `false` | `true` takes the serial number from an HP `printer-uuid` when the device ID has none (see below) |
+   | `useWsd` | `false` | `true` asks the printer's own WSD metadata for its serial number when the device ID has none (see below) |
 
 4. **Adapter Configuration** tab: during the pilot, set **Create communication
    logs** to *Always* (or *On failure*), so you can see each run from the UI.
@@ -137,18 +138,22 @@ adjust the script.
 ## Finding serial numbers (diagnostics)
 
 The job takes the serial number from the `SN:` field of the printer's IEEE 1284
-device ID. Many vendors leave it out, so `serial_number` can stay empty. Two
-other credential-free sources are built in, both off by default:
+device ID. Many vendors leave it out, so `serial_number` can stay empty.
+In the pilot, the Canon and Ricoh models didn't expose it anywhere in IPP. Two other
+credential-free sources are built in, both off by default, plus a diagnostics
+mode to check them first. When several sources have a value, the order is:
+device ID, then WSD, then the HP UUID.
 
 **`dumpAttributes=true`**: after a printer is found, the job sends a second
 IPP request for *all* attributes and reports them as job **warnings**, which
 you can read in Discovery Control Panel without probe access. Capability and
 media lists are left out. Attributes whose name suggests a serial number
 (`serial`, `sn`, `device-id`, `uuid`) come first. Each warning starts with
-`IPP dump <ip> (<model>) device-id serial=..., HP uuid serial candidate=...`.
-Long dumps are split into `[part n/m]` warnings. The dump never changes the
-CI that is reported, and if the second request fails you only get a warning
-saying so.
+`IPP dump <ip> (<model>) device-id serial=..., WSD serial=..., HP uuid serial candidate=...`.
+The first part also has a `WSD: ...` line with what the printer's WSD metadata
+says (see `useWsd`), even when `useWsd` is off. Long dumps are split into
+`[part n/m]` warnings. The dump never changes the CI that is reported, and
+if a request fails you only get a warning saying so.
 
 Use it only on a handful of printers per vendor (add their IPs as manual
 trigger CIs), then turn it off again: it produces several warnings per
@@ -163,6 +168,27 @@ accepted, and only for HP. **Before switching it on, compare the
 `HP uuid serial candidate` in a few dumps with the serial number on the
 devices' labels.** A wrong serial number is worse than none, because UCMDB
 may use it to match CIs.
+
+**`useWsd=true`**: most office printers support *Web Services on Devices*
+(WSD), which Windows uses to find and install them. The job sends the printer
+a WS-Discovery *Probe* on **UDP 3702**. The printer answers with the address
+of its metadata service, and the job then asks that service for the device
+metadata with a WS-Transfer *Get* over HTTP. The metadata includes
+`SerialNumber`, along with manufacturer, model, friendly name and firmware.
+Like IPP, this is read-only and needs no credentials. Notes:
+
+- Only printers whose device ID has no serial number are asked. Empty or
+  placeholder values (`N/A`, `000000`...) are ignored.
+- The probe needs to reach UDP 3702 on the printer, plus the HTTP port the
+  printer names in its answer, which differs by vendor. If a firewall blocks
+  them, the dump says `no WS-Discovery answer on udp/3702`. The printer is
+  still reported, just without a serial number.
+- A printer that doesn't answer adds up to two `connectTimeoutMs` waits to
+  its run.
+
+Check the `WSD:` lines with `dumpAttributes=true` on a few printers per
+vendor first, and compare `SerialNumber` with the device labels. Some devices
+put a MAC address or another ID there.
 
 ## MAC address from printer-uuid
 
@@ -199,6 +225,7 @@ On any machine with Java (no UCMDB needed):
 
 ```bash
 java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 [631] [--tls] [--path /extra]
+java -jar jython-standalone-2.7.4.jar jython_probe.py 10.1.2.3 --wsd     # WSD metadata only
 ```
 
 The repo's tests (`python -m unittest discover -s printer_discovery/tests -t .`)

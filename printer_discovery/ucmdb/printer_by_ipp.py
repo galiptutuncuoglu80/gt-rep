@@ -32,7 +32,13 @@ Adapter parameters (all optional):
   useHpUuidSerial    'true' to take the serial number from an HP printer-uuid
                      when the device ID has none (see serial_from_hp_uuid);
                      default false until verified against device labels
+  useWsd             'true' to ask the printer's own WSD metadata (a directed
+                     WS-Discovery probe to udp/3702, then a WS-Transfer Get
+                     over HTTP) for its serial number when the device ID has
+                     none (see wsd_info); default false. With dumpAttributes
+                     on, the WSD answer is also shown in the dump.
 """
+import re
 import struct
 
 try:
@@ -270,9 +276,9 @@ def build_record(ip, port, scheme, path, version, attrs):
 # HTTP framing (pure Python 2/3)
 # ---------------------------------------------------------------------------
 
-def build_http_request(ip, port, path, payload):
-    head = ('POST %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/ipp\r\n'
-            'Content-Length: %d\r\nConnection: close\r\n\r\n') % (path, ip, port, len(payload))
+def build_http_request(ip, port, path, payload, content_type='application/ipp'):
+    head = ('POST %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: %s\r\n'
+            'Content-Length: %d\r\nConnection: close\r\n\r\n') % (path, ip, port, content_type, len(payload))
     return head.encode('ascii') + payload
 
 
@@ -509,6 +515,266 @@ def format_attribute_dump(attrs, max_value_len=200, chunk_len=3000):
     return chunks
 
 
+# ---------------------------------------------------------------------------
+# WSD (Web Services on Devices): serial number from the device's own
+# metadata (pure Python 2/3; transport injected)
+# ---------------------------------------------------------------------------
+
+WSD_PORT = 3702
+_SOAP12 = 'http://www.w3.org/2003/05/soap-envelope'
+_WSA = 'http://schemas.xmlsoap.org/ws/2004/08/addressing'
+_WSDISCO = 'http://schemas.xmlsoap.org/ws/2005/04/discovery'
+_DEVPROF = 'http://schemas.xmlsoap.org/ws/2006/02/devprof'
+_WSX_GET = 'http://schemas.xmlsoap.org/ws/2004/09/transfer/Get'
+_SOAP_CONTENT_TYPE = 'application/soap+xml; charset=utf-8'
+
+try:
+    _unichr = unichr  # Python 2 / Jython
+except NameError:
+    _unichr = chr
+
+_ENTITY_RE = re.compile(r'&(#[xX][0-9a-fA-F]+|#[0-9]+|lt|gt|amp|quot|apos);')
+_NAMED_ENTITIES = {'lt': '<', 'gt': '>', 'amp': '&', 'quot': '"', 'apos': "'"}
+_URL_RE = re.compile(r'^(https?)://(\[[^\]]*\]|[^/:?#]+)(?::(\d+))?([^#]*)$', re.I)
+_SERIAL_PLACEHOLDERS = ('n/a', 'na', 'none', 'null', 'unknown', 'not available', '-',
+                        'serial number', 'serialnumber', 'default')
+
+
+def _new_message_id():
+    try:
+        from java.util import UUID
+        return 'urn:uuid:%s' % UUID.randomUUID()
+    except ImportError:
+        import uuid
+        return 'urn:uuid:%s' % uuid.uuid4()
+
+
+def _xml_escape(s):
+    return ('%s' % s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
+def _xml_unescape(s):
+    def repl(m):
+        e = m.group(1)
+        if e[0] != '#':
+            return _NAMED_ENTITIES[e]
+        try:
+            return _unichr(int(e[2:], 16) if e[1] in 'xX' else int(e[1:]))
+        except ValueError:
+            return m.group(0)
+    return _ENTITY_RE.sub(repl, s)
+
+
+def _xml_texts(xml, local_name):
+    """Texts of all <prefix:local_name ...>text</prefix:local_name> elements, any namespace prefix."""
+    pattern = r'<(?:[\w.-]+:)?%s(?:\s[^>]*?)?(?<!/)>(.*?)</(?:[\w.-]+:)?%s\s*>' % (local_name, local_name)
+    return [_xml_unescape(t.strip()) for t in re.findall(pattern, xml, re.S)]
+
+
+def _decode_text(data):
+    data = bytes(data)
+    try:
+        text = data.decode('utf-8')
+    except UnicodeError:
+        text = data.decode('latin-1')
+    return text.lstrip(u'\ufeff')
+
+
+def build_wsd_probe(message_id):
+    """Directed WS-Discovery Probe for DPWS devices (what Windows sends)."""
+    return ('<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="%s" xmlns:wsa="%s" xmlns:wsd="%s" xmlns:wsdp="%s">'
+            '<soap:Header>'
+            '<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>'
+            '<wsa:Action>%s/Probe</wsa:Action>'
+            '<wsa:MessageID>%s</wsa:MessageID>'
+            '</soap:Header>'
+            '<soap:Body><wsd:Probe><wsd:Types>wsdp:Device</wsd:Types></wsd:Probe></soap:Body>'
+            '</soap:Envelope>') % (_SOAP12, _WSA, _WSDISCO, _DEVPROF, _WSDISCO, message_id)
+
+
+def build_wsd_resolve(message_id, endpoint):
+    """WS-Discovery Resolve, for devices whose ProbeMatch has no XAddrs."""
+    return ('<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="%s" xmlns:wsa="%s" xmlns:wsd="%s">'
+            '<soap:Header>'
+            '<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>'
+            '<wsa:Action>%s/Resolve</wsa:Action>'
+            '<wsa:MessageID>%s</wsa:MessageID>'
+            '</soap:Header>'
+            '<soap:Body><wsd:Resolve><wsa:EndpointReference><wsa:Address>%s</wsa:Address>'
+            '</wsa:EndpointReference></wsd:Resolve></soap:Body>'
+            '</soap:Envelope>') % (_SOAP12, _WSA, _WSDISCO, _WSDISCO, message_id, _xml_escape(endpoint))
+
+
+def build_wsd_get(message_id, to):
+    """WS-Transfer Get: asks a DPWS device for its metadata (ThisModel, ThisDevice)."""
+    return ('<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="%s" xmlns:wsa="%s">'
+            '<soap:Header>'
+            '<wsa:To>%s</wsa:To>'
+            '<wsa:Action>%s</wsa:Action>'
+            '<wsa:MessageID>%s</wsa:MessageID>'
+            '<wsa:ReplyTo><wsa:Address>%s/role/anonymous</wsa:Address></wsa:ReplyTo>'
+            '</soap:Header>'
+            '<soap:Body/>'
+            '</soap:Envelope>') % (_SOAP12, _WSA, _xml_escape(to), _WSX_GET, message_id, _WSA)
+
+
+def parse_wsd_matches(xml, message_id=None):
+    """ProbeMatch/ResolveMatch entries -> [{'epr', 'xaddrs', 'types'}]; ignores replies to other requests."""
+    if message_id:
+        relates = [r.lower() for r in _xml_texts(xml, 'RelatesTo')]
+        if relates and message_id.lower() not in relates:
+            return []
+    out = []
+    pattern = r'<(?:[\w.-]+:)?(ProbeMatch|ResolveMatch)(?:\s[^>]*?)?(?<!/)>(.*?)</(?:[\w.-]+:)?\1\s*>'
+    for _kind, block in re.findall(pattern, xml, re.S):
+        addresses = _xml_texts(block, 'Address')
+        xaddrs = []
+        for x in _xml_texts(block, 'XAddrs'):
+            xaddrs.extend(x.split())
+        out.append({'epr': addresses[0] if addresses else '', 'xaddrs': xaddrs,
+                    'types': ' '.join(_xml_texts(block, 'Types')).split()})
+    return out
+
+
+def choose_xaddr(xaddrs, ip):
+    """
+    Picks the device's HTTP metadata address: the one on the triggered IP if
+    listed, else the first IPv4/hostname one, else the first one.
+    Returns (url, scheme, port, path) or None. The probe always connects to
+    the triggered IP; only scheme, port and path are taken from the URL.
+    """
+    parsed = []
+    for x in xaddrs:
+        m = _URL_RE.match(x.strip())
+        if not m:
+            continue
+        scheme = m.group(1).lower()
+        port = int(m.group(3)) if m.group(3) else (443 if scheme == 'https' else 80)
+        path = m.group(4) or '/'
+        if not path.startswith('/'):
+            path = '/' + path
+        parsed.append((m.group(2) == ip, m.group(2).startswith('['), (x.strip(), scheme, port, path)))
+    for on_ip, _ipv6, choice in parsed:
+        if on_ip:
+            return choice
+    for _on_ip, ipv6, choice in parsed:
+        if not ipv6:
+            return choice
+    return parsed[0][2] if parsed else None
+
+
+def parse_wsd_metadata(xml):
+    """DPWS ThisModel/ThisDevice fields from a WS-Transfer GetResponse."""
+    fields = (('serial', 'SerialNumber'), ('manufacturer', 'Manufacturer'), ('model', 'ModelName'),
+              ('model_number', 'ModelNumber'), ('friendly_name', 'FriendlyName'),
+              ('firmware', 'FirmwareVersion'))
+    out = {}
+    for key, name in fields:
+        values = [v for v in _xml_texts(xml, name) if v]
+        out[key] = values[0] if values else ''
+    return out
+
+
+def soap_fault(xml):
+    """None when xml is no SOAP Fault, else its reason text ('' if it gives none)."""
+    if not re.search(r'<(?:[\w.-]+:)?Fault[\s/>]', xml):
+        return None
+    texts = _xml_texts(xml, 'Text') or _xml_texts(xml, 'faultstring') or _xml_texts(xml, 'Value')
+    return texts[0][:120] if texts else ''
+
+
+def usable_serial(value):
+    """The serial number, or '' for empty values and placeholders such as 'N/A' or '000000'."""
+    s = (value or '').strip()
+    if not s or len(s) > 64 or s.lower() in _SERIAL_PLACEHOLDERS:
+        return ''
+    if not s.strip('0') or not s.strip('xX*'):
+        return ''
+    return s
+
+
+def wsd_info(ip, transport, port=WSD_PORT):
+    """
+    Asks the device itself over WSD, read-only and without credentials:
+    a directed WS-Discovery Probe to udp/3702 (Resolve if the answer has no
+    address), then a WS-Transfer Get of its metadata over HTTP.
+
+    transport must provide udp_request(ip, port, payload) -> [reply bytes]
+    and exchange(ip, port, tls, request_bytes) -> raw HTTP response bytes.
+    Returns a dict: serial, manufacturer, model, model_number, friendly_name,
+    firmware, address (metadata URL) and note (why no serial was found).
+    """
+    info = {'serial': '', 'manufacturer': '', 'model': '', 'model_number': '',
+            'friendly_name': '', 'firmware': '', 'address': '', 'note': ''}
+    probe_id = _new_message_id()
+    matches = []
+    for reply in transport.udp_request(ip, port, build_wsd_probe(probe_id).encode('utf-8')):
+        matches.extend(parse_wsd_matches(_decode_text(reply), probe_id))
+    if not matches:
+        info['note'] = 'no WS-Discovery answer on udp/%d' % port
+        return info
+    match = matches[0]
+    xaddrs = list(match['xaddrs'])
+    if not xaddrs and match['epr']:
+        resolve_id = _new_message_id()
+        for reply in transport.udp_request(ip, port, build_wsd_resolve(resolve_id, match['epr']).encode('utf-8')):
+            for m in parse_wsd_matches(_decode_text(reply), resolve_id):
+                xaddrs.extend(m['xaddrs'])
+    chosen = choose_xaddr(xaddrs, ip)
+    if chosen is None:
+        info['note'] = 'WS-Discovery answer without a metadata address'
+        return info
+    url, scheme, http_port, path = chosen
+    info['address'] = url
+    targets = []
+    for t in (match['epr'], url):  # DPWS wants the endpoint id; a few devices want the URL
+        if t and t not in targets:
+            targets.append(t)
+    note = ''
+    for to in targets:
+        payload = build_wsd_get(_new_message_id(), to).encode('utf-8')
+        request = build_http_request(ip, http_port, path, payload, _SOAP_CONTENT_TYPE)
+        try:
+            body = parse_http_response(transport.exchange(ip, http_port, scheme == 'https', request))
+        except HttpStatusError as e:
+            note = 'metadata request answered HTTP %d' % e.status
+            continue
+        text = _decode_text(body)
+        meta = parse_wsd_metadata(text)
+        if not any(meta.values()):  # e.g. a SOAP Fault sent with HTTP 200: try the next target
+            fault = soap_fault(text)
+            if fault is None:
+                note = 'metadata response holds no device metadata'
+            else:
+                note = 'metadata request answered a SOAP fault' + (': %s' % fault if fault else '')
+            continue
+        info.update(meta)
+        info['serial'] = usable_serial(meta['serial'])
+        if not meta['serial']:
+            info['note'] = 'device metadata has no serial number'
+        elif not info['serial']:
+            info['note'] = 'placeholder serial "%s" ignored' % meta['serial']
+        return info
+    info['note'] = note
+    return info
+
+
+def format_wsd_summary(wsd):
+    """One line for the attribute dump."""
+    if not wsd:
+        return 'WSD: not queried'
+    labels = (('serial', 'SerialNumber'), ('manufacturer', 'Manufacturer'), ('model', 'ModelName'),
+              ('model_number', 'ModelNumber'), ('friendly_name', 'FriendlyName'),
+              ('firmware', 'FirmwareVersion'), ('address', 'address'))
+    parts = ['%s=%s' % (label, wsd[key]) for key, label in labels if wsd.get(key)]
+    if wsd.get('note'):
+        parts.append('note: %s' % wsd['note'])
+    return 'WSD: %s' % (', '.join(parts) if parts else 'no data')
+
+
 class JavaTransport:
     """Java socket transport used on the probe (Jython)."""
 
@@ -533,6 +799,28 @@ class JavaTransport:
         except CATCHABLE:
             pass
         return True
+
+    def udp_request(self, ip, port, payload, attempts=2):
+        """Sends one datagram (once more if unanswered); returns the first reply as [bytes], or []."""
+        import jarray
+        from java.net import DatagramSocket, DatagramPacket, InetAddress, SocketTimeoutException
+        data = jarray.array([b if b < 128 else b - 256 for b in bytearray(payload)], 'b')
+        sock = DatagramSocket()
+        try:
+            sock.setSoTimeout(self.connect_timeout_ms)
+            target = InetAddress.getByName(ip)
+            buf = jarray.zeros(65535, 'b')
+            for _ in range(attempts):
+                sock.send(DatagramPacket(data, len(data), target, port))
+                packet = DatagramPacket(buf, len(buf))
+                try:
+                    sock.receive(packet)
+                except SocketTimeoutException:
+                    continue
+                return [bytes(bytearray([b & 0xff for b in buf[:packet.getLength()]]))]
+            return []
+        finally:
+            sock.close()
 
     def exchange(self, ip, port, tls, request):
         import jarray
@@ -611,6 +899,46 @@ def _param(Framework, name, default):
     return ('%s' % v).strip()
 
 
+def _error_text(e):
+    """Text of an exception (Jython: Java ones too) that never fails on odd encodings."""
+    for fmt in (u'%s', '%s'):
+        try:
+            return fmt % (e,)
+        except CATCHABLE:
+            pass
+    return e.__class__.__name__
+
+
+def _wsd_or_note(ip, transport, logger):
+    """wsd_info() that never raises: a failure comes back as the note."""
+    try:
+        wsd = wsd_info(ip, transport)
+    except CATCHABLE as e:
+        logger.debugException('WSD query failed for %s' % ip)
+        return {'serial': '', 'note': 'WSD query failed: %s' % _error_text(e)}
+    try:
+        logger.debug('WSD for %s: %s' % (ip, format_wsd_summary(wsd)))
+    except CATCHABLE:
+        pass
+    return wsd
+
+
+def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial):
+    """dumpAttributes: every IPP attribute plus the WSD answer, as job warnings."""
+    header = 'IPP dump %s (%s) device-id serial=%s, WSD serial=%s, HP uuid serial candidate=%s, uuid MAC=%s' % (
+        ip, record['make_model'] or '?', ipp_serial or '-', (wsd or {}).get('serial') or '-',
+        hp_uuid_serial or '-', mac_from_uuid(record['uuid'], record) or '-')
+    try:
+        all_attrs = fetch_all_attributes(ip, transport, record['port'], record['scheme'], record['path'])
+        chunks = format_attribute_dump(all_attrs)
+    except CATCHABLE as e:
+        logger.debugException('IPP attribute dump failed for %s' % ip)
+        chunks = ['request for all attributes failed: %s' % _error_text(e)]
+    chunks = [format_wsd_summary(wsd) + ('\n' + chunks[0] if chunks else '')] + chunks[1:]
+    for i, chunk in enumerate(chunks):
+        Framework.reportWarning('%s [part %d/%d]\n%s' % (header, i + 1, len(chunks), chunk))
+
+
 def build_oshv(record, ci_type, report_endpoint, report_mac=True):
     from appilog.common.system.types.vectors import ObjectStateHolderVector
     import modeling
@@ -680,6 +1008,7 @@ def DiscoveryMain(Framework):
     report_mac = _param(Framework, 'reportMacFromUuid', 'true').lower() != 'false'
     dump = _param(Framework, 'dumpAttributes', 'false').lower() == 'true'
     use_hp_uuid_serial = _param(Framework, 'useHpUuidSerial', 'false').lower() == 'true'
+    use_wsd = _param(Framework, 'useWsd', 'false').lower() == 'true'
 
     try:
         record, _attrs, open_ports, note = probe_host(ip, transport, port, use_tls, DEFAULT_PATHS + extra)
@@ -695,6 +1024,15 @@ def DiscoveryMain(Framework):
             Framework.reportWarning('%s: %s' % (ip, note))
         return ObjectStateHolderVector()
 
+    # Serial number sources, in order: IPP device ID, the device's WSD
+    # metadata (useWsd), the HP printer-uuid (useHpUuidSerial).
+    ipp_serial = record['serial']
+    wsd = None
+    if dump or (use_wsd and not record['serial']):
+        wsd = _wsd_or_note(ip, transport, logger)
+        if use_wsd and wsd.get('serial') and not record['serial']:
+            record['serial'] = wsd['serial']
+
     hp_uuid_serial = ''
     if is_hp(record):
         hp_uuid_serial = serial_from_hp_uuid(record['uuid'])
@@ -704,17 +1042,10 @@ def DiscoveryMain(Framework):
     if dump:
         # Diagnostics only: shown as job warnings so they can be read from the UI.
         # A failure here never affects the printer CI that is reported.
-        header = 'IPP dump %s (%s) device-id serial=%s, HP uuid serial candidate=%s, uuid MAC=%s' % (
-            ip, record['make_model'] or '?', record['serial'] or '-', hp_uuid_serial or '-',
-            mac_from_uuid(record['uuid'], record) or '-')
         try:
-            all_attrs = fetch_all_attributes(ip, transport, record['port'], record['scheme'], record['path'])
-            chunks = format_attribute_dump(all_attrs)
-        except CATCHABLE as e:
+            _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial)
+        except CATCHABLE:
             logger.debugException('IPP attribute dump failed for %s' % ip)
-            chunks = ['request for all attributes failed: %s' % e]
-        for i, chunk in enumerate(chunks):
-            Framework.reportWarning('%s [part %d/%d]\n%s' % (header, i + 1, len(chunks), chunk))
 
     logger.info('IPP printer at %s: %s (sn=%s, location=%s)'
                 % (ip, record['make_model'], record['serial'] or '-', record['location']))

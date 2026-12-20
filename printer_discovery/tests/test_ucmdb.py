@@ -8,6 +8,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -50,6 +51,125 @@ class SocketTransport:
             return data
         finally:
             s.close()
+
+    def udp_request(self, ip, port, payload, wait=0.5):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(wait)
+        try:
+            s.sendto(payload, (ip, port))
+            try:
+                return [s.recvfrom(65535)[0]]
+            except socket.timeout:
+                return []
+        finally:
+            s.close()
+
+
+class FakeWsdDevice:
+    """A DPWS printer on 127.0.0.1: WS-Discovery on UDP plus its HTTP metadata endpoint."""
+
+    EPR = "urn:uuid:3f0e2a51-7c11-4d2e-9a6b-583879891b40"
+    FAULT = ('<?xml version="1.0" encoding="UTF-8"?>'
+             '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+             'xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"><s:Body><s:Fault>'
+             '<s:Code><s:Value>s:Sender</s:Value><s:Subcode><s:Value>a:DestinationUnreachable</s:Value>'
+             '</s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">No route can be determined</s:Text>'
+             '</s:Reason></s:Fault></s:Body></s:Envelope>')
+
+    def __init__(self, serial="E174M500123", xaddrs_in_probe=True, refuse=(), refusal="http", answer=True):
+        self.serial = serial
+        self.xaddrs_in_probe = xaddrs_in_probe
+        self.refuse = refuse  # which wsa:To targets the metadata endpoint refuses: "endpoint" id and/or "url"
+        self.refusal = refusal  # how: "http" (HTTP 400) or "fault" (SOAP Fault sent with HTTP 200)
+        self.answer = answer
+        self.udp_messages = []
+        self.http_requests = []
+
+    async def __aenter__(self):
+        loop = asyncio.get_running_loop()
+        self.http = await asyncio.start_server(self._http, "127.0.0.1", 0)
+        self.http_port = self.http.sockets[0].getsockname()[1]
+        self.xaddr = "http://127.0.0.1:%d/wsd/device" % self.http_port
+        device = self
+
+        class Udp(asyncio.DatagramProtocol):
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def datagram_received(self, data, addr):
+                text = data.decode("utf-8")
+                device.udp_messages.append(text)
+                if not device.answer:
+                    return
+                mid = re.search(r"<wsa:MessageID>(.*?)</wsa:MessageID>", text).group(1)
+                if "/discovery/Probe<" in text:
+                    xaddrs = (device.xaddr + " http://[fe80::1]:%d/wsd/device" % device.http_port
+                              if device.xaddrs_in_probe else None)
+                    reply = device._match("ProbeMatches", "ProbeMatch", mid, xaddrs)
+                elif "/discovery/Resolve<" in text:
+                    reply = device._match("ResolveMatches", "ResolveMatch", mid, device.xaddr)
+                else:
+                    return
+                self.transport.sendto(reply.encode("utf-8"), addr)
+
+        self.udp, _ = await loop.create_datagram_endpoint(Udp, local_addr=("127.0.0.1", 0))
+        self.udp_port = self.udp.get_extra_info("sockname")[1]
+        return self
+
+    async def __aexit__(self, *exc):
+        self.udp.close()
+        self.http.close()
+        await self.http.wait_closed()
+
+    def _match(self, outer, inner, mid, xaddrs):
+        # Prefixes differ from ours on purpose (real devices pick their own).
+        return ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+                'xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" '
+                'xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery">'
+                '<s:Header><a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/%s</a:Action>'
+                '<a:RelatesTo>%s</a:RelatesTo></s:Header>'
+                '<s:Body><d:%s><d:%s>'
+                '<a:EndpointReference><a:Address>%s</a:Address></a:EndpointReference>'
+                '<d:Types>wsdp:Device wprt:PrintDeviceType</d:Types>%s'
+                '<d:MetadataVersion>1</d:MetadataVersion>'
+                '</d:%s></d:%s></s:Body></s:Envelope>') % (
+            outer, mid, outer, inner, self.EPR,
+            "<d:XAddrs>%s</d:XAddrs>" % xaddrs if xaddrs else "", inner, outer)
+
+    def _metadata(self):
+        serial = "<wsdp:SerialNumber>%s</wsdp:SerialNumber>" % self.serial if self.serial is not None else ""
+        return ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" '
+                'xmlns:wsx="http://schemas.xmlsoap.org/ws/2004/09/mex" '
+                'xmlns:wsdp="http://schemas.xmlsoap.org/ws/2006/02/devprof"><soap:Body><wsx:Metadata>'
+                '<wsx:MetadataSection Dialect="http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisModel">'
+                '<wsdp:ThisModel><wsdp:Manufacturer xml:lang="en">RICOH</wsdp:Manufacturer>'
+                '<wsdp:ManufacturerUrl>http://www.ricoh.com</wsdp:ManufacturerUrl>'
+                '<wsdp:ModelName xml:lang="en">M 320F</wsdp:ModelName>'
+                '<wsdp:ModelNumber>M320F</wsdp:ModelNumber></wsdp:ThisModel></wsx:MetadataSection>'
+                '<wsx:MetadataSection Dialect="http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisDevice">'
+                '<wsdp:ThisDevice><wsdp:FriendlyName xml:lang="en">Lab &amp; Print</wsdp:FriendlyName>'
+                '<wsdp:FirmwareVersion>V2.03</wsdp:FirmwareVersion>%s</wsdp:ThisDevice>'
+                '</wsx:MetadataSection></wsx:Metadata></soap:Body></soap:Envelope>') % serial
+
+    async def _http(self, reader, writer):
+        head = await reader.readuntil(b"\r\n\r\n")
+        length = int(re.search(rb"Content-Length: (\d+)", head, re.I).group(1))
+        body = (await reader.readexactly(length)).decode("utf-8")
+        self.http_requests.append((head.decode("latin-1"), body))
+        to = re.search(r"<wsa:To>(.*?)</wsa:To>", body).group(1)
+        if ("url" if to == self.xaddr else "endpoint") in self.refuse:
+            if self.refusal == "fault":
+                status, payload = "200 OK", self.FAULT.encode("utf-8")
+            else:
+                status, payload = "400 Bad Request", b""
+        else:
+            status, payload = "200 OK", self._metadata().encode("utf-8")
+        writer.write(("HTTP/1.1 %s\r\nContent-Type: application/soap+xml\r\nContent-Length: %d\r\n"
+                      "Connection: close\r\n\r\n" % (status, len(payload))).encode("ascii") + payload)
+        await writer.drain()
+        writer.close()
 
 
 async def _start(mode):
@@ -194,7 +314,7 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[part 1/", fw.warnings[0])
         self.assertEqual(fp.paths[-1], "/ipp")  # dump reuses the path that answered
 
-    async def _run_with_record(self, record, params):
+    def _run_sync(self, record, params):
         orig = printer_by_ipp.probe_host
         printer_by_ipp.probe_host = lambda *a, **k: (dict(record), {}, [631], "")
         try:
@@ -202,6 +322,69 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
             return printer_by_ipp.DiscoveryMain(fw), fw
         finally:
             printer_by_ipp.probe_host = orig
+
+    async def _run_with_record(self, record, params):
+        return self._run_sync(record, params)
+
+    async def _run_with_wsd_device(self, record, params, device):
+        # DiscoveryMain blocks, so it runs in a thread while the fake device answers.
+        orig = printer_by_ipp.wsd_info
+        printer_by_ipp.wsd_info = lambda ip, transport: orig(ip, transport, device.udp_port)
+        try:
+            return await asyncio.to_thread(self._run_sync, record, params)
+        finally:
+            printer_by_ipp.wsd_info = orig
+
+    def _ricoh(self, device_id="MFG:RICOH;MDL:M 320F;CLS:PRINTER;"):
+        return printer_by_ipp.build_record("127.0.0.1", 631, "ipp", "/ipp/print", "2.0", {
+            "printer-make-and-model": ["RICOH M 320F"], "printer-device-id": [device_id]})
+
+    async def test_wsd_serial_used_only_when_enabled(self):
+        async with FakeWsdDevice() as dev:
+            oshv, fw = await self._run_with_wsd_device(self._ricoh(), {}, dev)
+            self.assertNotIn("serial_number", oshv[0].attrs)
+            self.assertEqual(dev.udp_messages, [])  # off by default: not even asked
+            oshv, fw = await self._run_with_wsd_device(self._ricoh(), {"useWsd": "true"}, dev)
+        self.assertEqual(oshv[0].attrs["serial_number"], "E174M500123")
+        self.assertEqual(fw.warnings, [])
+
+    async def test_wsd_not_asked_when_device_id_has_serial(self):
+        async with FakeWsdDevice() as dev:
+            oshv, _ = await self._run_with_wsd_device(
+                self._ricoh("MFG:RICOH;MDL:M 320F;SN:FROMIPP01;"), {"useWsd": "true"}, dev)
+        self.assertEqual(oshv[0].attrs["serial_number"], "FROMIPP01")
+        self.assertEqual(dev.udp_messages, [])
+
+    async def test_dump_shows_wsd_without_setting_serial(self):
+        async with FakeWsdDevice() as dev:
+            oshv, fw = await self._run_with_wsd_device(self._ricoh(), {"dumpAttributes": "true"}, dev)
+        self.assertNotIn("serial_number", oshv[0].attrs)
+        self.assertIn("device-id serial=-, WSD serial=E174M500123, HP uuid serial candidate=-", fw.warnings[0])
+        self.assertIn("\nWSD: SerialNumber=E174M500123, Manufacturer=RICOH, ModelName=M 320F, ModelNumber=M320F, "
+                      "FriendlyName=Lab & Print, FirmwareVersion=V2.03, address=%s" % dev.xaddr, fw.warnings[0])
+
+    async def test_wsd_failure_never_drops_the_printer(self):
+        orig = printer_by_ipp.wsd_info
+        printer_by_ipp.wsd_info = lambda *a: 1 / 0
+        try:
+            oshv, fw = await self._run_with_record(self._ricoh(), {"useWsd": "true", "dumpAttributes": "true"})
+        finally:
+            printer_by_ipp.wsd_info = orig
+        self.assertEqual(oshv[0].ci_type, "netprinter")
+        self.assertNotIn("serial_number", oshv[0].attrs)
+        self.assertIn("WSD: note: WSD query failed: division by zero", fw.warnings[0])
+
+    async def test_dump_failure_never_drops_the_printer(self):
+        orig_info, orig_summary = printer_by_ipp.wsd_info, printer_by_ipp.format_wsd_summary
+        printer_by_ipp.wsd_info = lambda *a: {"serial": "E174M500123", "note": ""}
+        printer_by_ipp.format_wsd_summary = lambda *a: 1 / 0
+        try:
+            oshv, fw = await self._run_with_record(self._ricoh(), {"useWsd": "true", "dumpAttributes": "true"})
+        finally:
+            printer_by_ipp.wsd_info, printer_by_ipp.format_wsd_summary = orig_info, orig_summary
+        self.assertEqual(oshv[0].ci_type, "netprinter")
+        self.assertEqual(oshv[0].attrs["serial_number"], "E174M500123")  # a dump failure loses nothing
+        self.assertEqual(fw.warnings, [])
 
     async def test_hp_uuid_serial_only_used_when_enabled(self):
         rec = printer_by_ipp.build_record("10.0.0.5", 631, "ipp", "/ipp/print", "2.0", {
@@ -254,8 +437,118 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fw.warnings, [])
 
 
+class WsdTests(unittest.IsolatedAsyncioTestCase):
+    async def _info(self, dev):
+        return await asyncio.to_thread(printer_by_ipp.wsd_info, "127.0.0.1", SocketTransport(), dev.udp_port)
+
+    async def test_serial_from_device_metadata(self):
+        async with FakeWsdDevice() as dev:
+            info = await self._info(dev)
+        self.assertEqual(info, {
+            "serial": "E174M500123", "manufacturer": "RICOH", "model": "M 320F", "model_number": "M320F",
+            "friendly_name": "Lab & Print", "firmware": "V2.03", "address": dev.xaddr, "note": ""})
+        self.assertIn("<wsd:Types>wsdp:Device</wsd:Types>", dev.udp_messages[0])
+        head, body = dev.http_requests[0]
+        self.assertTrue(head.startswith("POST /wsd/device HTTP/1.1\r\n"))
+        self.assertIn("Content-Type: application/soap+xml; charset=utf-8", head)
+        self.assertIn("<wsa:To>%s</wsa:To>" % dev.EPR, body)
+        self.assertIn("<wsa:Action>http://schemas.xmlsoap.org/ws/2004/09/transfer/Get</wsa:Action>", body)
+
+    async def test_resolve_when_probe_match_has_no_address(self):
+        async with FakeWsdDevice(xaddrs_in_probe=False) as dev:
+            info = await self._info(dev)
+        self.assertEqual(info["serial"], "E174M500123")
+        self.assertEqual(len(dev.udp_messages), 2)
+        self.assertIn("/discovery/Resolve</wsa:Action>", dev.udp_messages[1])
+        self.assertIn("<wsa:Address>%s</wsa:Address>" % dev.EPR, dev.udp_messages[1])
+
+    async def test_url_as_target_when_endpoint_id_is_refused(self):
+        for refusal in ("http", "fault"):
+            async with FakeWsdDevice(refuse=("endpoint",), refusal=refusal) as dev:
+                info = await self._info(dev)
+            self.assertEqual((info["serial"], info["note"]), ("E174M500123", ""), refusal)
+            targets = [re.search(r"<wsa:To>(.*?)</wsa:To>", body).group(1) for _, body in dev.http_requests]
+            self.assertEqual(targets, [dev.EPR, dev.xaddr], refusal)
+
+    async def test_refused_for_every_target(self):
+        cases = [("http", "metadata request answered HTTP 400"),
+                 ("fault", "metadata request answered a SOAP fault: No route can be determined")]
+        for refusal, note in cases:
+            async with FakeWsdDevice(refuse=("endpoint", "url"), refusal=refusal) as dev:
+                info = await self._info(dev)
+            self.assertEqual((info["serial"], info["manufacturer"], info["note"]), ("", "", note))
+            self.assertEqual(len(dev.http_requests), 2)
+
+    async def test_no_answer(self):
+        async with FakeWsdDevice(answer=False) as dev:
+            info = await self._info(dev)
+        self.assertEqual((info["serial"], info["note"]), ("", "no WS-Discovery answer on udp/%d" % dev.udp_port))
+        self.assertEqual(dev.http_requests, [])
+
+    async def test_missing_or_placeholder_serial(self):
+        cases = [(None, "device metadata has no serial number"),
+                 ("000000000", 'placeholder serial "000000000" ignored'),
+                 ("N/A", 'placeholder serial "N/A" ignored')]
+        for serial, note in cases:
+            async with FakeWsdDevice(serial=serial) as dev:
+                info = await self._info(dev)
+            self.assertEqual((info["serial"], info["note"], info["manufacturer"]), ("", note, "RICOH"))
+
+
+class WsdParsingTests(unittest.TestCase):
+    def test_answers_to_other_requests_are_ignored(self):
+        xml = FakeWsdDevice()._match("ProbeMatches", "ProbeMatch", "urn:uuid:theirs", "http://10.0.0.9/wsd")
+        self.assertEqual(printer_by_ipp.parse_wsd_matches(xml, "urn:uuid:mine"), [])
+        expected = [{"epr": FakeWsdDevice.EPR, "xaddrs": ["http://10.0.0.9/wsd"],
+                     "types": ["wsdp:Device", "wprt:PrintDeviceType"]}]
+        self.assertEqual(printer_by_ipp.parse_wsd_matches(xml, "urn:uuid:theirs"), expected)
+        self.assertEqual(printer_by_ipp.parse_wsd_matches(xml, "URN:UUID:THEIRS"), expected)
+
+    def test_soap_fault(self):
+        self.assertEqual(printer_by_ipp.soap_fault(FakeWsdDevice.FAULT), "No route can be determined")
+        self.assertEqual(printer_by_ipp.soap_fault("<s:Envelope><s:Body><s:Fault/></s:Body></s:Envelope>"), "")
+        self.assertIsNone(printer_by_ipp.soap_fault(FakeWsdDevice()._metadata()))
+
+    def test_choose_xaddr_prefers_the_triggered_ip(self):
+        xaddrs = ["http://[fe80::1]:80/wsd", "http://printer.local:5357/dev", "https://10.0.0.5/wsd/x?y=1"]
+        self.assertEqual(printer_by_ipp.choose_xaddr(xaddrs, "10.0.0.5"),
+                         ("https://10.0.0.5/wsd/x?y=1", "https", 443, "/wsd/x?y=1"))
+        self.assertEqual(printer_by_ipp.choose_xaddr(xaddrs, "10.0.0.6"),
+                         ("http://printer.local:5357/dev", "http", 5357, "/dev"))
+        self.assertEqual(printer_by_ipp.choose_xaddr(xaddrs[:1], "10.0.0.6"),
+                         ("http://[fe80::1]:80/wsd", "http", 80, "/wsd"))
+        self.assertIsNone(printer_by_ipp.choose_xaddr(["soap.udp://10.0.0.5:3702"], "10.0.0.5"))
+
+    def test_usable_serial(self):
+        for bad in ("", "  ", "0000", "N/A", "unknown", "XXXXXXXX", "-", "x" * 65):
+            self.assertEqual(printer_by_ipp.usable_serial(bad), "", bad)
+        self.assertEqual(printer_by_ipp.usable_serial(" 3920M800123 "), "3920M800123")
+
+    def test_get_request_escapes_the_target(self):
+        xml = printer_by_ipp.build_wsd_get("urn:uuid:1", "http://10.0.0.5/wsd?a=1&b=<2>")
+        self.assertIn("<wsa:To>http://10.0.0.5/wsd?a=1&amp;b=&lt;2&gt;</wsa:To>", xml)
+
+    def test_self_closing_and_entity_values(self):
+        meta = printer_by_ipp.parse_wsd_metadata(
+            '<wsdp:ThisDevice><wsdp:SerialNumber/><wsdp:FriendlyName>R&#228;um &#x41;</wsdp:FriendlyName>'
+            '</wsdp:ThisDevice>')
+        self.assertEqual((meta["serial"], meta["friendly_name"]), ("", "R\u00e4um A"))
+
+
 @unittest.skipUnless(JYTHON_JAR and JAVA, "set JYTHON_JAR to a jython-standalone 2.7 jar")
 class JythonTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wsd_over_java_udp_and_http(self):
+        async with FakeWsdDevice() as dev:
+            proc = await asyncio.create_subprocess_exec(
+                JAVA, "-jar", JYTHON_JAR, os.path.join(UCMDB_DIR, "jython_probe.py"),
+                "127.0.0.1", "--wsd", str(dev.udp_port),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            out, err = await asyncio.wait_for(proc.communicate(), 180)
+        self.assertEqual(proc.returncode, 0, err.decode())
+        got = json.loads(out.decode().strip().splitlines()[-1])
+        self.assertEqual((got["serial"], got["address"], got["friendly_name"], got["note"]),
+                         ("E174M500123", dev.xaddr, "Lab & Print", ""))
+
     async def test_java_transport_matches_python_scanner(self):
         fp, server, port = await _start("ok")
         async with server:
