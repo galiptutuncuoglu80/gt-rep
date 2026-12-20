@@ -201,8 +201,11 @@ manufacturer is Ricoh, the job reads them with plain HTTP GET requests:
 - `/web/guest/en/websys/status/configuration.cgi` (Device Info)
 - `/web/guest/en/websys/status/getUnificationCounter.cgi` (counter)
 - `/web/guest/en/websys/webArch/topPage.cgi` (top page)
+- `/machinei.asp?Lang=en-us` (the *Machine Information* tab of the smaller
+  models' own UI, e.g. the M 320F, which answers 404 for the pages above)
 
-It stops at the first page that shows a Machine ID. It uses HTTP on port 80,
+It stops at the first page that shows a Machine ID (in the page text, or set
+by a script on the page as `machineID = "..."`). It uses HTTP on port 80,
 and HTTPS on 443 when port 80 doesn't answer or redirects there. It sends the
 `cookieOnOffChecker=on` cookie that the interface sets in browsers, and nothing
 else. Notes:
@@ -215,19 +218,21 @@ else. Notes:
 - With `dumpAttributes=true`, the `RICOH WEB:` line shows what each page
   returned, including a short piece of its text when there is no Machine ID,
   so the page list can be adjusted for other firmware.
-- Newer small models (e.g. the **M 320F**) don't have these pages (HTTP 404)
-  and have their own web UI. Their IPP `printer-more-info` points at it
-  (`http://<ip>/index.html`). For those, the dump adds `RICOH EXPLORE` parts:
-  the job reads that start page and, breadth first, the pages, scripts and
-  status/info data they reference (at most 14 requests, two links deep), and
-  lists Machine ID candidates, where the Machine ID / serial label appears,
-  what each request returned and what it left alone. It only sends GET
-  requests to the printer itself, and never requests form targets, images,
-  styles, script libraries or anything whose name suggests a change (reset,
-  save, set, login, print, job...). This runs only with
-  `dumpAttributes=true` and never sets the serial number; once the dump
-  shows where a model keeps its Machine ID, that page can be added to the
-  list above.
+- Smaller models (e.g. the **M 320F**) don't have the classic pages (HTTP
+  404) and have their own web UI, which their IPP `printer-more-info` points
+  at (`http://<ip>/index.html`, which leads to `index.asp`, `main.asp` and its
+  Status / Counter / Machine Information tabs). When none of the pages above
+  shows a Machine ID, the dump adds `RICOH EXPLORE` parts: the job reads that
+  start page and, breadth first, the pages, scripts and status/info data they
+  reference (at most 14 requests, two links deep, one language per page,
+  Machine/serial pages first), and lists Machine ID candidates, where the
+  Machine ID / serial label appears, what each request returned and what it
+  left alone. It only sends GET requests to the printer itself, and never
+  requests form targets, images, styles, script libraries or anything whose
+  name suggests a change (reset, save, set, login, print, job...). This runs
+  only with `dumpAttributes=true` and never sets the serial number; once the
+  dump shows where another model keeps its Machine ID, that page can be added
+  to the list above.
 
 ## MAC address from printer-uuid
 

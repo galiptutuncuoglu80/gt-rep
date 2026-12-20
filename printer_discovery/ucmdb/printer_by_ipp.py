@@ -800,6 +800,7 @@ RICOH_WEB_PATHS = (
     '/web/guest/en/websys/status/configuration.cgi',         # Status/Information > Device Info
     '/web/guest/en/websys/status/getUnificationCounter.cgi',  # Counter page, also shows the Machine ID
     '/web/guest/en/websys/webArch/topPage.cgi',               # top page ("Machine Information" on some models)
+    '/machinei.asp?Lang=en-us',  # small models' own UI (M 320F...): Home > Machine Information tab
 )
 RICOH_WEB_BASES = (('http', 80), ('https', 443))
 _RICOH_ID_LABELS = ('machine id', 'serial number', 'serial no.', 'serial no', 'machine serial number',
@@ -831,7 +832,8 @@ def labeled_value(tokens, labels):
     """
     The ID printed next to one of the labels, e.g. 'Machine ID' ':' 'E174M500123'
     in separate table cells or 'Machine ID: E174M500123' in one; '' when the
-    label is missing or what follows it doesn't look like an ID.
+    label is missing or what follows it doesn't look like an ID (serial
+    numbers have digits, so the next row's label, say 'Firmware', is no ID).
     """
     for i, token in enumerate(tokens):
         name, _sep, rest = token.partition(':')
@@ -840,7 +842,7 @@ def labeled_value(tokens, labels):
         candidates = [rest.strip()] + [t.strip(' :') for t in tokens[i + 1:i + 3]]
         for value in candidates:
             if value:
-                return value if _ID_VALUE_RE.match(value) else ''
+                return value if _ID_VALUE_RE.match(value) and re.search(r'\d', value) else ''
     return ''
 
 
@@ -898,13 +900,20 @@ def ricoh_web_info(ip, transport, paths=RICOH_WEB_PATHS, bases=RICOH_WEB_BASES):
             # 'Machine ID' wins over other serial labels (an option's serial number, say)
             value = labeled_value(tokens, _RICOH_ID_LABELS[:1]) or labeled_value(tokens, _RICOH_ID_LABELS)
             serial = usable_serial(value)
+            if not value:
+                # some firmware writes the value with a script: var machineID = "..."
+                serial = (_id_candidates(text, 'data') or [''])[0]
             if serial:
                 info.update(serial=serial, url=url)
                 info['pages'].append((url, 'Machine ID %s' % serial))
                 return info
             hint = _page_hint(tokens) or 'none; HTML: %s' % ' '.join(text.split())[:200]  # e.g. a script redirect
-            info['pages'].append((url, 'HTTP 200, %s; page text: %s' % (
-                'placeholder ID "%s" ignored' % value if value else 'no Machine ID', hint)))
+            outcome = 'HTTP 200, %s; page text: %s' % (
+                'placeholder ID "%s" ignored' % value if value else 'no Machine ID', hint)
+            around = _label_hits(text, 1)
+            if around:
+                outcome += '; HTML around the label: %s' % around[0]
+            info['pages'].append((url, outcome))
             break
     if any(outcome.startswith('HTTP 200') for _url, outcome in info['pages']):
         info['note'] = 'no Machine ID on the guest pages'
@@ -964,7 +973,9 @@ _LABEL_RE = re.compile(r'machine[\s_-]*id|serial[\s_-]*(?:no\b|num)', re.I)
 _ID_KEYS = (r'machine[\s_-]*id', r'serial[\s_-]*(?:no|num(?:ber)?)')  # Machine ID first
 _KV_TEMPLATE = r'''(?:%s)["']?\s*[:=]\s*["']([A-Za-z0-9][A-Za-z0-9-]{4,31})["']'''
 _XML_TEMPLATE = r'''<(?:[\w.-]+:)?(?:%s)(?:\s[^>]*)?>\s*([A-Za-z0-9][A-Za-z0-9-]{4,31})\s*<'''
-_PRIORITY_RE = re.compile(r'machine|serial|info|device|status|system|counter', re.I)
+_ID_PAGE_RE = re.compile(r'machine|serial', re.I)
+_PRIORITY_RE = re.compile(r'info|device|status|system|counter', re.I)
+_ENGLISH_RE = re.compile(r'[?&](?:lang|language|locale)=en', re.I)
 
 
 def _doc_dir(path):
@@ -1038,9 +1049,10 @@ def _page_refs(text, kind):
     """Unique [(reference, 'link' | 'form')] in the order they appear, links from markup first."""
     found = []
     if kind == 'html':
+        # a refresh is where the page sends the browser at once: followed like an HTTP redirect
+        found.extend((value, 'redirect') for value in _REF_REFRESH_RE.findall(text))
         for attr, value in _REF_ATTR_RE.findall(text):
             found.append((value, 'form' if attr.lower() == 'action' else 'link'))
-        found.extend((value, 'link') for value in _REF_REFRESH_RE.findall(text))
     found.extend((value, 'link') for value in _REF_LITERAL_RE.findall(text))
     found.extend((value, 'link') for value in _REF_ABS_RE.findall(text))
     refs, seen = [], set()
@@ -1136,6 +1148,7 @@ def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
 
     queue = [(path, 0, _doc_dir(path), first)]
     seen = set([path])
+    pages = set([path.split('?', 1)[0]])  # paths without their query, to skip ?Lang=... variants
     fetches = 1
     while queue:
         path, depth, doc_dir, result = queue.pop(0)
@@ -1158,7 +1171,6 @@ def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
                 refs = [('/', 'root')]  # no start page: try the root
             else:
                 refs = []
-            kind = 'redirect'
         else:
             kind = _content_kind(path, text)
             if kind == 'html':
@@ -1184,14 +1196,16 @@ def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
                 outcome += ', content: %s' % ' '.join(text.split())[:150]
             info['fetched'].append((path, outcome + ', %d refs' % len(refs)))
         targets = []
-        for ref, how in refs:
+        # English first: of a page's ?Lang=... variants only the first is read
+        for ref, how in sorted(refs, key=lambda r: 0 if _ENGLISH_RE.search(r[0]) else 1):
             target = resolve_ref(ref, doc_dir, ip)
             if not target or target in seen:
                 continue
             seen.add(target)
+            follow = how in ('redirect', 'root')  # where the device itself sends a browser: same depth
             if how == 'form':
                 policy = 'form target'
-            elif how in ('redirect', 'root'):  # where the device itself sends a browser
+            elif follow:
                 policy = 'unsafe name' if unsafe_ref(target) else 'fetch'
             else:
                 policy = _fetch_policy(target)
@@ -1199,14 +1213,19 @@ def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
                 continue
             if policy != 'fetch':
                 info['skipped'].append((target, policy))
-            elif depth + (0 if kind == 'redirect' else 1) > max_depth:
+                continue
+            page = target.split('?', 1)[0]
+            if page in pages and not follow:
+                continue  # the same page in another language
+            target_depth = depth if follow else depth + 1
+            if target_depth > max_depth:
                 info['skipped'].append((target, 'depth'))
-            else:
-                targets.append(target)
-        # likely device-info names first, so the request budget goes to them
-        targets.sort(key=lambda t: 0 if _PRIORITY_RE.search(t) else 1)
-        next_depth = depth if kind == 'redirect' else depth + 1
-        queue.extend((t, next_depth, doc_dir, None) for t in targets)
+                continue
+            pages.add(page)
+            targets.append((target, target_depth))
+        # likely Machine ID pages first, then other device-info names, so the request budget goes to them
+        targets.sort(key=lambda t: 0 if _ID_PAGE_RE.search(t[0]) else 1 if _PRIORITY_RE.search(t[0]) else 2)
+        queue.extend((t, d, doc_dir, None) for t, d in targets)
     if not info['serial']:
         info['note'] = ('no Machine ID found' if any(o.startswith('HTTP 200') for _p, o in info['fetched'])
                         else 'no page answered (see fetched)')

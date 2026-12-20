@@ -280,6 +280,23 @@ EXPLORE_SITE = {
 EXPLORE_NEVER_ASKED = ("/cgi-bin/reboot.cgi", "/api/settings/save", "/api/jobs/list", "/cgi-bin/login.cgi",
                        "/js/jquery-3.5.1.min.js", "/img/logo.png", "/css/main.css", "/api/xyz/abc")
 
+# The M 320F's own UI as seen in production: /index.html refreshes to index.asp, which links a
+# main.asp per language; its Home page links the Status / Counter / Machine Information tabs.
+M320F_SITE = {
+    "/index.html": '<html><head><meta http-equiv="refresh" content="0; url=index.asp" /></head></html>',
+    "/index.asp": ('<html><head><title>Index</title><link href="/css/style.css" rel="stylesheet"></head><body>'
+                   '<a href="main.asp?Lang=de">Deutsch</a> <a href="main.asp?Lang=en-us">English</a> '
+                   '<a href="main.asp?Lang=fr">Fran&ccedil;ais</a></body></html>'),
+    "/main.asp?Lang=en-us": ('<html><head><title>Status</title></head><body>'
+                             '<a href="/counter.asp?Lang=en-us">Counter</a> '
+                             '<a href="/machinei.asp?Lang=en-us">Machine Information</a> '
+                             '<a href="/version.asp">Version</a> <a href="/pass.asp?Lang=en-us">Password</a> '
+                             '<a href="/faxRxStroeFile.asp?Lang=en-us">Fax</a></body></html>'),
+    "/counter.asp?Lang=en-us": "<html><body><p>Counter: 12345</p></body></html>",
+    "/machinei.asp?Lang=en-us": ('<html><body><table><tr><td>Machine ID</td><td>:</td><td>3100R123456</td></tr>'
+                                 '<tr><td>Firmware Version</td><td>:</td><td>V2.03</td></tr></table></body></html>'),
+}
+
 
 class ScriptedTransport:
     """Answers exchange() from a table {(port, tls, path): raw response or exception}; records requests."""
@@ -794,7 +811,7 @@ class RicohWebTests(unittest.IsolatedAsyncioTestCase):
         async with FakeRicohWeb(mode="guest_disabled") as web:
             info = await self._info(web)
         self.assertEqual((info["serial"], info["note"]), ("", "guest pages not available (see pages)"))
-        self.assertEqual(len(info["pages"]), 3)
+        self.assertEqual(len(info["pages"]), 4)
         self.assertTrue(info["pages"][0][1].startswith("HTTP 302 -> http://127.0.0.1:"), info["pages"])
         self.assertIn("authForm.cgi", printer_by_ipp.format_ricoh_summary(info))
 
@@ -803,7 +820,7 @@ class RicohWebTests(unittest.IsolatedAsyncioTestCase):
             info = await self._info(web)
         self.assertEqual((info["serial"], info["note"]), ("", "no Machine ID on the guest pages"))
         self.assertIn("Device Name | : | RNP583879891B40", info["pages"][0][1])  # page text for the dump
-        self.assertEqual([o.split(",")[0] for _, o in info["pages"]], ["HTTP 200", "HTTP 404", "HTTP 200"])
+        self.assertEqual([o.split(",")[0] for _, o in info["pages"]], ["HTTP 200", "HTTP 404", "HTTP 200", "HTTP 404"])
 
 
 class RicohWebParsingTests(unittest.TestCase):
@@ -856,6 +873,33 @@ class RicohWebParsingTests(unittest.TestCase):
             tokens("<td>Machine ID</td><td>:</td><td></td></tr><tr><td>Total Memory</td>"), label), "")
         self.assertEqual(printer_by_ipp.labeled_value(tokens(
             "<script>var a='Machine ID: X1234567';</script><p>Machine ID</p><p>Y7654321</p>"), label), "Y7654321")
+        # serial numbers have digits: a one-word label in the next row is not the value
+        self.assertEqual(printer_by_ipp.labeled_value(
+            tokens("<td>Machine ID</td><td>:</td><td></td></tr><tr><td>Firmware</td>"), label), "")
+
+    def test_m320f_machine_information_page(self):
+        machinei = "/machinei.asp?Lang=en-us"
+        config, counter, top = FakeRicohWeb.CONFIG, FakeRicohWeb.COUNTER, FakeRicohWeb.TOP
+        t = ScriptedTransport({
+            (80, False, config): _http_response("302 Found", headers=[("Location", "https://10.0.0.7" + config)]),
+            (443, True, machinei): _http_response("200 OK", M320F_SITE[machinei])})
+        info = printer_by_ipp.ricoh_web_info("10.0.0.7", t)
+        self.assertEqual((info["serial"], info["url"]), ("3100R123456", "https://10.0.0.7:443" + machinei))
+        self.assertEqual([p for _port, _tls, p in t.requests], [config, config, counter, top, machinei])
+        self.assertEqual([o for _u, o in info["pages"]][1:4], ["HTTP 404"] * 3)
+
+    def test_machine_id_written_by_a_script_and_label_html_in_the_dump(self):
+        page = ('<script>var machineID = "3100R654321";</script><table><tr><td>Machine ID</td><td>:</td>'
+                '<td><script>document.write(machineID);</script></td></tr><tr><td>Firmware</td><td>V2.03</td>'
+                '</tr></table>')
+        t = ScriptedTransport({(80, False, FakeRicohWeb.CONFIG): _http_response("200 OK", page)})
+        self.assertEqual(printer_by_ipp.ricoh_web_info("10.0.0.7", t)["serial"], "3100R654321")
+        page = "<table><tr><td>Machine ID</td><td>:</td><td>-------</td></tr></table>"
+        t = ScriptedTransport({(80, False, FakeRicohWeb.CONFIG): _http_response("200 OK", page)})
+        outcome = printer_by_ipp.ricoh_web_info("10.0.0.7", t)["pages"][0][1]
+        self.assertTrue(outcome.startswith("HTTP 200, no Machine ID; page text: "), outcome)
+        self.assertTrue(outcome.endswith("; HTML around the label: <table><tr><td>Machine ID</td><td>:</td>"
+                                         "<td>-------</td></tr></table>"), outcome)
 
     def test_machine_id_wins_and_script_pages_show_their_html(self):
         page = "<p>Serial Number</p><p>HDD0012345</p><p>Machine ID</p><p>W393P800123</p>"
@@ -912,6 +956,20 @@ class RicohExploreTests(unittest.TestCase):
                       summary)
         self.assertIn("\nstart page HTML: <!DOCTYPE html><html><head><title>", summary)
         self.assertIn("\nnot fetched: /js/jquery-3.5.1.min.js (library); ", summary)
+
+    def test_m320f_style_ui_refresh_and_language_variants(self):
+        t = self._transport(site=M320F_SITE)
+        info = printer_by_ipp.ricoh_web_explore(self.IP, t)
+        self.assertEqual((info["serial"], info["url"]),
+                         ("3100R123456", "https://10.0.0.7:443/machinei.asp?Lang=en-us"))
+        # the refresh doesn't use up a level; one language of main.asp; the Machine Information tab first
+        self.assertEqual([p for _port, _tls, p in t.requests],
+                         ["/index.html", "/index.html", "/index.asp", "/main.asp?Lang=en-us",
+                          "/machinei.asp?Lang=en-us", "/counter.asp?Lang=en-us", "/version.asp"])
+        skipped = dict(info["skipped"])
+        self.assertEqual((skipped["/pass.asp?Lang=en-us"], skipped["/faxRxStroeFile.asp?Lang=en-us"]),
+                         ("not a read name", "unsafe name"))
+        self.assertNotIn("/main.asp?Lang=de", skipped)
 
     def test_request_budget_and_depth(self):
         t = self._transport()
