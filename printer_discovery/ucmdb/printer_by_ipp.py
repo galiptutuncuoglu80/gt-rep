@@ -41,7 +41,9 @@ Adapter parameters (all optional):
                      number) from the Web Image Monitor pages it shows to
                      guests, when the device ID and WSD have none (see
                      ricoh_web_info); default false. With dumpAttributes on,
-                     the outcome is also shown in the dump.
+                     the outcome is also shown in the dump, and when those
+                     pages have no Machine ID the dump also explores the
+                     printer's own web UI (see ricoh_web_explore).
 """
 import re
 import struct
@@ -923,6 +925,325 @@ def format_ricoh_summary(info, limit=1500):
     return ('RICOH WEB: note: %s%s' % (info.get('note', ''), ' [%s]' % pages if pages else ''))[:limit]
 
 
+# ---------------------------------------------------------------------------
+# Ricoh web explorer: diagnostics only (runs with dumpAttributes), for models
+# whose web UI is not the classic Web Image Monitor, e.g. the M 320F, whose
+# IPP printer-more-info points at /index.html. It reads that start page and
+# then, breadth first, the pages, scripts and status/info data they
+# reference, to show where the Machine ID is. GET only, same device only,
+# never a name that suggests a change (reset, save, login, print...).
+# ---------------------------------------------------------------------------
+
+_EXPLORE_HEADERS = (('Cookie', 'cookieOnOffChecker=on'),
+                    ('User-Agent', 'Mozilla/5.0 (compatible; printer-discovery)'),
+                    ('Accept', '*/*'))
+_EXPLORE_MAX_FETCHES = 14
+_EXPLORE_MAX_DEPTH = 2
+_REF_ATTR_RE = re.compile(r'''\b(src|href|action)\s*=\s*["']([^"'<>\s]{1,200})["']''', re.I)
+_REF_REFRESH_RE = re.compile(r'''<meta[^>]+http-equiv\s*=\s*["']?refresh[^>]*?url\s*=\s*([^"'>\s;]+)''', re.I)
+_REF_LITERAL_RE = re.compile(
+    r'''["']((?:\.{0,2}/)?[A-Za-z0-9_.~/-]{1,160}\.(?:html?|js|cgi|json|xml|txt|php|aspx?|lua|fcgi)'''
+    r'''(?:\?[^"'<>\s]{0,80})?)["']''', re.I)
+_REF_ABS_RE = re.compile(r'''["'](/[A-Za-z_][A-Za-z0-9_.~-]{2,}(?:/[A-Za-z0-9_.~-]+)*/?(?:\?[^"'<>\s]{0,80})?)["']''')
+_SKIP_EXT_RE = re.compile(
+    r'\.(?:png|gif|jpe?g|ico|svg|bmp|webp|css|woff2?|ttf|eot|otf|map|pdf|zip|gz|bin|cab|exe|mp3|mp4|wav)$', re.I)
+_STATIC_EXT_RE = re.compile(r'\.(?:html?|js)$', re.I)
+_LIBRARY_RE = re.compile(r'jquery|bootstrap|angular|react|vue|polyfill|vendor|lodash|moment|chart|^d3\.|'
+                         r'underscore|backbone|require|knockout|prototype|mootools|modernizr', re.I)
+_READ_WORD_RE = re.compile(r'status|info|machine|device|system|counter|version|inquiry|about|summary|serial|'
+                           r'general|product|model|home|top|main|menu|frame|index|lang|msg|message|string|'
+                           r'resource|common|config', re.I)
+_UNSAFE_SUBSTRINGS = ('reboot', 'reset', 'restart', 'shutdown', 'factory', 'delete', 'erase', 'logout', 'logoff',
+                      'signout', 'upgrade', 'firmware', 'upload', 'passw', 'apply', 'submit', 'cancel', 'clear')
+_UNSAFE_WORDS = ('set', 'setup', 'settings', 'save', 'write', 'update', 'remove', 'del', 'add', 'edit', 'change',
+                 'modify', 'put', 'post', 'do', 'exec', 'cmd', 'command', 'action', 'init', 'initialize', 'format',
+                 'test', 'job', 'jobs', 'scan', 'fax', 'mail', 'send', 'cert', 'admin', 'auth', 'login', 'logon',
+                 'signin', 'power', 'sleep', 'wizard', 'import', 'export', 'backup', 'restore', 'install')
+_WORD_RE = re.compile(r'[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+')
+_LABEL_RE = re.compile(r'machine[\s_-]*id|serial[\s_-]*(?:no\b|num)', re.I)
+_ID_KEYS = (r'machine[\s_-]*id', r'serial[\s_-]*(?:no|num(?:ber)?)')  # Machine ID first
+_KV_TEMPLATE = r'''(?:%s)["']?\s*[:=]\s*["']([A-Za-z0-9][A-Za-z0-9-]{4,31})["']'''
+_XML_TEMPLATE = r'''<(?:[\w.-]+:)?(?:%s)(?:\s[^>]*)?>\s*([A-Za-z0-9][A-Za-z0-9-]{4,31})\s*<'''
+_PRIORITY_RE = re.compile(r'machine|serial|info|device|status|system|counter', re.I)
+
+
+def _doc_dir(path):
+    return path.split('?', 1)[0].rsplit('/', 1)[0] + '/'
+
+
+def resolve_ref(ref, doc_dir, ip):
+    """The path on this device a page reference points to ('/a/b.cgi?x=1'), or None (other host, '#', js...)."""
+    ref = _xml_unescape(ref.strip()).replace('\\/', '/')
+    if not ref or ref.lower().startswith(('#', 'javascript:', 'mailto:', 'data:', 'tel:', 'about:', 'blob:')):
+        return None
+    m = re.match(r'(?i)^(?:https?:)?//([^/:?#]+)(?::\d+)?(/[^#]*)?', ref)
+    if m:
+        if m.group(1).lower() != ip.lower():
+            return None
+        ref = m.group(2) or '/'
+    elif re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', ref):
+        return None
+    path, sep, query = ref.split('#', 1)[0].partition('?')
+    if not path.startswith('/'):
+        path = doc_dir + path
+    parts = []
+    for seg in path.split('/'):
+        if seg == '..':
+            if parts:
+                parts.pop()
+        elif seg and seg != '.':
+            parts.append(seg)
+    norm = '/' + '/'.join(parts) + ('/' if path.endswith('/') and parts else '')
+    return norm + (sep + query if sep else '')
+
+
+def unsafe_ref(ref):
+    """True when a path's name suggests that requesting it could change something (reset, save, login, print...)."""
+    low = ref.lower()
+    if any(s in low for s in _UNSAFE_SUBSTRINGS):
+        return True
+    for word in _WORD_RE.findall(ref):
+        w = word.lower()
+        if w in _UNSAFE_WORDS or (w.startswith(('print', 'test', 'setting')) and w not in ('printer', 'printers')):
+            return True
+    return False
+
+
+def _fetch_policy(path):
+    """'fetch', or why the explorer leaves a referenced path alone ('skip' ones aren't even listed)."""
+    name = path.split('?', 1)[0]
+    if _SKIP_EXT_RE.search(name):
+        return 'skip'  # images, styles, fonts
+    if unsafe_ref(path):
+        return 'unsafe name'
+    if _LIBRARY_RE.search(name.rsplit('/', 1)[-1]):
+        return 'library'
+    if _STATIC_EXT_RE.search(name) or _READ_WORD_RE.search(name):
+        return 'fetch'
+    return 'not a read name'
+
+
+def _content_kind(path, text):
+    name = path.split('?', 1)[0].lower()
+    if name.endswith('.js'):
+        return 'js'
+    head = text[:2000].lower()
+    if name.endswith(('.html', '.htm', '/')) or any(t in head for t in ('<html', '<!doctype html', '<frameset',
+                                                                         '<body', '<head')):
+        return 'html'
+    return 'data'
+
+
+def _page_refs(text, kind):
+    """Unique [(reference, 'link' | 'form')] in the order they appear, links from markup first."""
+    found = []
+    if kind == 'html':
+        for attr, value in _REF_ATTR_RE.findall(text):
+            found.append((value, 'form' if attr.lower() == 'action' else 'link'))
+        found.extend((value, 'link') for value in _REF_REFRESH_RE.findall(text))
+    found.extend((value, 'link') for value in _REF_LITERAL_RE.findall(text))
+    found.extend((value, 'link') for value in _REF_ABS_RE.findall(text))
+    refs, seen = [], set()
+    for value, how in found:
+        if value not in seen:
+            seen.add(value)
+            refs.append((value, how))
+    return refs
+
+
+def _id_candidates(text, kind):
+    """Machine ID / serial number values a page or data file shows (Machine ID first)."""
+    found = []
+    if kind == 'html':
+        tokens = html_text_tokens(text)
+        found.append(labeled_value(tokens, _RICOH_ID_LABELS[:1]) or labeled_value(tokens, _RICOH_ID_LABELS))
+    for key in _ID_KEYS:
+        for template in (_KV_TEMPLATE, _XML_TEMPLATE):
+            found.extend(re.findall(template % key, text, re.I))
+    out = []
+    for value in found:
+        value = usable_serial(value)
+        if value and re.search(r'\d', value) and value not in out:  # labels like "machineId" have no digit
+            out.append(value)
+    return out
+
+
+def _label_hits(text, limit=2):
+    """Text around the first Machine ID / serial labels (or keys) in a page or script."""
+    hits = []
+    for m in _LABEL_RE.finditer(text):
+        context = ' '.join(text[max(0, m.start() - 60):m.end() + 120].split())
+        if context not in hits:
+            hits.append(context)
+            if len(hits) >= limit:
+                break
+    return hits
+
+
+def _http_get_any(ip, transport, scheme, port, path):
+    """(status, redirect location, decoded body) for any content type; body is '' unless status is 200."""
+    request = build_http_get(ip, port, path, _EXPLORE_HEADERS)
+    try:
+        body = parse_http_response(transport.exchange(ip, port, scheme == 'https', request))
+    except HttpStatusError as e:
+        return e.status, e.location, ''
+    return 200, '', _decode_text(body)
+
+
+def more_info_path(more_info):
+    """Path of the IPP printer-more-info URL (the device's own web page), else /index.html."""
+    m = re.match(r'(?i)^https?://[^/?#]+(/[^#]*)?', (more_info or '').strip())
+    return (m.group(1) or '/') if m else '/index.html'
+
+
+def ricoh_web_explore(ip, transport, start='/index.html', bases=RICOH_WEB_BASES,
+                      max_fetches=_EXPLORE_MAX_FETCHES, max_depth=_EXPLORE_MAX_DEPTH):
+    """
+    Diagnostics for Ricoh web UIs other than the classic Web Image Monitor:
+    reads the start page, then breadth first the pages, scripts and
+    status/info data it references (up to max_fetches requests, max_depth
+    links away), and collects Machine ID candidates and where the label
+    appears. Uses HTTP on port 80, or HTTPS when port 80 redirects there or
+    doesn't answer. Only GET, only this device, never a name unsafe_ref
+    flags, never a form target, images, styles or script libraries.
+
+    Returns a dict: serial and url (the first Machine ID candidate), base,
+    start, candidates [(value, path)], fetched [(path, outcome)], hits
+    [(path, text around the label)], skipped [(path, why)], head (start of
+    the start page's HTML) and note.
+    """
+    info = {'serial': '', 'url': '', 'base': '', 'start': start, 'candidates': [], 'fetched': [],
+            'hits': [], 'skipped': [], 'head': '', 'note': ''}
+    first = None
+    path = start
+    for scheme, port in bases:
+        try:
+            first = _http_get_any(ip, transport, scheme, port, path)
+        except CATCHABLE as e:
+            info['fetched'].append(('%s:%d%s' % (scheme, port, path), 'no answer: %s' % _error_text(e)[:80]))
+            continue
+        status, location = first[0], first[1]
+        if status in _REDIRECTS and scheme == 'http' and location.lower().startswith('https:'):
+            info['fetched'].append(('%s:%d%s' % (scheme, port, path), 'redirects to %s' % location[:100]))
+            path = resolve_ref(location, _doc_dir(path), ip) or path
+            first = None
+            continue
+        info['base'] = '%s:%d' % (scheme, port)
+        break
+    if first is None:
+        info['note'] = 'web server not reachable'
+        return info
+
+    queue = [(path, 0, _doc_dir(path), first)]
+    seen = set([path])
+    fetches = 1
+    while queue:
+        path, depth, doc_dir, result = queue.pop(0)
+        if result is None:
+            if fetches >= max_fetches:
+                info['skipped'].append((path, 'budget'))
+                continue
+            fetches += 1
+            try:
+                result = _http_get_any(ip, transport, scheme, port, path)
+            except CATCHABLE as e:
+                info['fetched'].append((path, 'no answer: %s' % _error_text(e)[:80]))
+                continue
+        status, location, text = result
+        if status != 200:
+            info['fetched'].append((path, 'HTTP %d%s' % (status, ' -> %s' % location[:100] if location else '')))
+            if status in _REDIRECTS and location:
+                refs = [(location, 'redirect')]
+            elif depth == 0 and '/' not in seen:
+                refs = [('/', 'root')]  # no start page: try the root
+            else:
+                refs = []
+            kind = 'redirect'
+        else:
+            kind = _content_kind(path, text)
+            if kind == 'html':
+                doc_dir = _doc_dir(path)  # scripts resolve their paths against the page that loads them
+            refs = _page_refs(text, kind)
+            for value in _id_candidates(text, kind):
+                if len(info['candidates']) < 5:
+                    info['candidates'].append((value, path))
+                    if not info['serial']:
+                        info.update(serial=value, url='%s://%s:%d%s' % (scheme, ip, port, path))
+            for context in _label_hits(text):
+                if len(info['hits']) < 8:
+                    info['hits'].append((path, context))
+            outcome = 'HTTP 200, %d chars' % len(text)
+            if kind == 'html':
+                titles = _xml_texts(text, 'title')
+                if titles and titles[0]:
+                    outcome += ', title "%s"' % ' '.join(titles[0].split())[:60]
+                outcome += ', text: %s' % (' '.join(html_text_tokens(text))[:100] or '-')
+                if not info['head']:
+                    info['head'] = ' '.join(text.split())[:400]
+            elif kind == 'data':
+                outcome += ', content: %s' % ' '.join(text.split())[:150]
+            info['fetched'].append((path, outcome + ', %d refs' % len(refs)))
+        targets = []
+        for ref, how in refs:
+            target = resolve_ref(ref, doc_dir, ip)
+            if not target or target in seen:
+                continue
+            seen.add(target)
+            if how == 'form':
+                policy = 'form target'
+            elif how in ('redirect', 'root'):  # where the device itself sends a browser
+                policy = 'unsafe name' if unsafe_ref(target) else 'fetch'
+            else:
+                policy = _fetch_policy(target)
+            if policy == 'skip':
+                continue
+            if policy != 'fetch':
+                info['skipped'].append((target, policy))
+            elif depth + (0 if kind == 'redirect' else 1) > max_depth:
+                info['skipped'].append((target, 'depth'))
+            else:
+                targets.append(target)
+        # likely device-info names first, so the request budget goes to them
+        targets.sort(key=lambda t: 0 if _PRIORITY_RE.search(t) else 1)
+        next_depth = depth if kind == 'redirect' else depth + 1
+        queue.extend((t, next_depth, doc_dir, None) for t in targets)
+    if not info['serial']:
+        info['note'] = ('no Machine ID found' if any(o.startswith('HTTP 200') for _p, o in info['fetched'])
+                        else 'no page answered (see fetched)')
+    return info
+
+
+def format_explore_summary(info, limit=6000):
+    """A few lines for the attribute dump, most useful first (split into parts by split_text)."""
+    if not info:
+        return 'RICOH EXPLORE: not run'
+    found = ', '.join('%s at %s' % c for c in info.get('candidates', []))
+    lines = ['RICOH EXPLORE (%s, start %s): %s' % (
+        info.get('base') or '-', info.get('start', '-'),
+        'Machine ID candidates: %s' % found if found else 'note: %s' % info.get('note', ''))]
+    if info.get('hits'):
+        lines.append('label hits: ' + ' || '.join('%s: %s' % h for h in info['hits']))
+    if info.get('fetched'):
+        lines.append('fetched: ' + '; '.join('%s %s' % f for f in info['fetched']))
+    if info.get('head'):
+        lines.append('start page HTML: ' + info['head'])
+    if info.get('skipped'):
+        lines.append('not fetched: ' + '; '.join('%s (%s)' % s for s in info['skipped'][:80]))
+    return '\n'.join(lines)[:limit]
+
+
+def split_text(text, size=3000):
+    """Pieces of at most size characters, cut at line ends where possible."""
+    parts = []
+    while len(text) > size:
+        cut = text.rfind('\n', 0, size)
+        if cut <= 0:
+            cut = size
+        parts.append(text[:cut])
+        text = text[cut:].lstrip('\n')
+    return parts + [text] if text else parts
+
+
 class JavaTransport:
     """Java socket transport used on the probe (Jython)."""
 
@@ -972,7 +1293,6 @@ class JavaTransport:
 
     def exchange(self, ip, port, tls, request):
         import jarray
-        from java.io import ByteArrayOutputStream
         from java.lang import System
         sock = self._connect(ip, port)
         try:
@@ -985,17 +1305,16 @@ class JavaTransport:
             out.flush()
             inp = sock.getInputStream()
             buf = jarray.zeros(65536, 'b')
-            bos = ByteArrayOutputStream()
             deadline = System.currentTimeMillis() + self.timeout_ms
             data = bytearray()
             while True:
                 n = inp.read(buf)
                 if n < 0:
                     break
-                bos.write(buf, 0, n)
-                if bos.size() > _MAX_RESPONSE:
+                # only the new bytes are converted, so large pages (web UI scripts) stay fast
+                data.extend(bytearray([b & 0xff for b in buf[:n]]))
+                if len(data) > _MAX_RESPONSE:
                     raise IppError('response too large')
-                data = bytearray([b & 0xff for b in bos.toByteArray()])
                 if http_response_complete(bytes(data)):
                     break
                 if System.currentTimeMillis() > deadline:
@@ -1071,7 +1390,8 @@ def _query_or_note(what, query, summary, ip, transport, logger):
     return result
 
 
-def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh=None):
+def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh=None,
+                 explore=None):
     """dumpAttributes: every IPP attribute plus the WSD (and Ricoh web) answers, as job warnings."""
     header = 'IPP dump %s (%s) device-id serial=%s, WSD serial=%s, HP uuid serial candidate=%s, uuid MAC=%s' % (
         ip, record['make_model'] or '?', ipp_serial or '-', (wsd or {}).get('serial') or '-',
@@ -1086,6 +1406,8 @@ def _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_u
     if ricoh is not None:
         summary += '\n' + format_ricoh_summary(ricoh)
     chunks = [summary + ('\n' + chunks[0] if chunks else '')] + chunks[1:]
+    if explore is not None:
+        chunks.extend(split_text(format_explore_summary(explore)))  # parts of their own: it can be long
     for i, chunk in enumerate(chunks):
         Framework.reportWarning('%s [part %d/%d]\n%s' % (header, i + 1, len(chunks), chunk))
 
@@ -1152,8 +1474,9 @@ def DiscoveryMain(Framework):
     port = int(_param(Framework, 'ippPort', '631'))
     use_tls = _param(Framework, 'useTls', 'false').lower() == 'true'
     extra = [p.strip() for p in _param(Framework, 'extraPaths', '').split(',') if p.strip()]
-    transport = JavaTransport(int(_param(Framework, 'connectTimeoutMs', '1500')),
-                              int(_param(Framework, 'timeoutMs', '5000')))
+    connect_ms = int(_param(Framework, 'connectTimeoutMs', '1500'))
+    timeout_ms = int(_param(Framework, 'timeoutMs', '5000'))
+    transport = JavaTransport(connect_ms, timeout_ms)
     ci_type = _param(Framework, 'printerCiType', 'netprinter')
     report_endpoint = _param(Framework, 'reportServiceEndpoint', 'true').lower() != 'false'
     report_mac = _param(Framework, 'reportMacFromUuid', 'true').lower() != 'false'
@@ -1192,6 +1515,15 @@ def DiscoveryMain(Framework):
         if use_ricoh_web and ricoh.get('serial') and not record['serial']:
             record['serial'] = ricoh['serial']
 
+    explore = None
+    if dump and ricoh is not None and not ricoh.get('serial'):
+        # Diagnostics only (never sets the serial): where does this model's web UI show the Machine ID?
+        # Scripts can be large, so its requests get more time than IPP ones.
+        def explore_web_ui(i, _t):
+            return ricoh_web_explore(i, JavaTransport(connect_ms, max(timeout_ms, 15000)),
+                                     more_info_path(record.get('more_info', '')))
+        explore = _query_or_note('Ricoh web explore', explore_web_ui, format_explore_summary, ip, transport, logger)
+
     hp_uuid_serial = ''
     if is_hp(record):
         hp_uuid_serial = serial_from_hp_uuid(record['uuid'])
@@ -1202,7 +1534,7 @@ def DiscoveryMain(Framework):
         # Diagnostics only: shown as job warnings so they can be read from the UI.
         # A failure here never affects the printer CI that is reported.
         try:
-            _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh)
+            _report_dump(Framework, logger, ip, transport, record, ipp_serial, wsd, hp_uuid_serial, ricoh, explore)
         except CATCHABLE:
             logger.debugException('IPP attribute dump failed for %s' % ip)
 

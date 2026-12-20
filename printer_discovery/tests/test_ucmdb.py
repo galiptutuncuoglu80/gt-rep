@@ -232,6 +232,55 @@ class FakeRicohWeb:
         writer.close()
 
 
+class FakeWebSite:
+    """Static pages on 127.0.0.1 (a printer's web UI), 404 for anything else; records the paths asked."""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.requests = []
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def _handle(self, reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+        path = head.split(" ")[1]
+        self.requests.append(path)
+        body = self.pages.get(path)
+        payload = (body or "").encode("utf-8")
+        writer.write(("HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (
+            "200 OK" if body is not None else "404 Not Found", len(payload))).encode("latin-1") + payload)
+        await writer.drain()
+        writer.close()
+
+
+# A web UI like the newer small Ricoh models': a start page whose script loads the device data.
+EXPLORE_SITE = {
+    "/index.html": (
+        '<!DOCTYPE html><html><head><title>Web Image Monitor</title>'
+        '<link rel="stylesheet" href="css/main.css"><script src="js/jquery-3.5.1.min.js"></script>'
+        '<script src="js/app.js"></script></head><body><img src="img/logo.png">'
+        '<a href="status.html">Status</a> <a href="javascript:void(0)">x</a> '
+        '<a href="http://www.ricoh.com/">Ricoh</a> <a href="/help/about.html">About</a>'
+        '<form action="/cgi-bin/login.cgi" method="post"></form></body></html>'),
+    "/js/app.js": ('var api={info:"/api/device/info",reboot:"/cgi-bin/reboot.cgi",'
+                   'save:"/api/settings/save",jobs:"/api/jobs/list",other:"/api/xyz/abc"};'
+                   'fetch("lang/en.json");'),
+    "/lang/en.json": '{"machineId":"Machine ID","serialNo":"--------"}',
+    "/api/device/info": '{"model":"M 320F","machineId":"3100R123456"}',
+    "/status.html": "<html><body><p>Status: Ready</p></body></html>",
+    "/help/about.html": "<html><body>About</body></html>",
+}
+EXPLORE_NEVER_ASKED = ("/cgi-bin/reboot.cgi", "/api/settings/save", "/api/jobs/list", "/cgi-bin/login.cgi",
+                       "/js/jquery-3.5.1.min.js", "/img/logo.png", "/css/main.css", "/api/xyz/abc")
+
+
 class ScriptedTransport:
     """Answers exchange() from a table {(port, tls, path): raw response or exception}; records requests."""
 
@@ -468,9 +517,14 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(oshv[0].attrs["serial_number"], "E174M500123")  # a dump failure loses nothing
         self.assertEqual(fw.warnings, [])
 
-    async def _run_with_sources(self, record, params, wsd_serial="", ricoh_web=None):
-        """DiscoveryMain with WSD and the Ricoh web reader replaced; returns (oshv, fw, ricoh_calls)."""
+    async def _run_with_sources(self, record, params, wsd_serial="", ricoh_web=None, explore=None):
+        """
+        DiscoveryMain with WSD, the Ricoh web reader and explorer replaced;
+        returns (oshv, fw, ricoh_calls). Explorer calls go to self.explore_calls.
+        """
         calls = []
+        self.explore_calls = []
+        transports = []  # (connect, timeout) of each JavaTransport DiscoveryMain builds
 
         def fake_ricoh(ip, transport):
             calls.append(ip)
@@ -478,13 +532,24 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
                 raise ricoh_web
             return ricoh_web or {"serial": "W393P800123", "url": "http://x/config", "note": "", "pages": []}
 
-        saved = printer_by_ipp.wsd_info, printer_by_ipp.ricoh_web_info
+        def fake_explore(ip, transport, start):
+            self.explore_calls.append((ip, start, transports[-1]))
+            if isinstance(explore, Exception):
+                raise explore
+            return explore or {"serial": "", "base": "https:443", "start": start, "candidates": [],
+                               "note": "no Machine ID found", "fetched": [(start, "HTTP 200, 10 chars")]}
+
+        saved = (printer_by_ipp.wsd_info, printer_by_ipp.ricoh_web_info, printer_by_ipp.ricoh_web_explore,
+                 printer_by_ipp.JavaTransport)
         printer_by_ipp.wsd_info = lambda *a: {"serial": wsd_serial, "note": "" if wsd_serial else "no answer"}
         printer_by_ipp.ricoh_web_info = fake_ricoh
+        printer_by_ipp.ricoh_web_explore = fake_explore
+        printer_by_ipp.JavaTransport = lambda *a: (transports.append(a), SocketTransport())[1]
         try:
             oshv, fw = await self._run_with_record(record, params)
         finally:
-            printer_by_ipp.wsd_info, printer_by_ipp.ricoh_web_info = saved
+            (printer_by_ipp.wsd_info, printer_by_ipp.ricoh_web_info, printer_by_ipp.ricoh_web_explore,
+             printer_by_ipp.JavaTransport) = saved
         return oshv, fw, calls
 
     async def test_ricoh_web_serial_used_only_when_enabled(self):
@@ -515,6 +580,44 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(oshv[0].ci_type, "netprinter")
         self.assertNotIn("serial_number", oshv[0].attrs)
         self.assertIn("RICOH WEB: note: Ricoh web query failed: boom", fw.warnings[0])
+
+    NO_ID = {"serial": "", "url": "", "note": "guest pages not available (see pages)", "pages": []}
+
+    async def test_dump_explores_the_web_ui_when_guest_pages_have_no_machine_id(self):
+        rec = self._ricoh()
+        rec["more_info"] = "http://127.0.0.1:80/index.html"  # the M 320F's printer-more-info
+        found = {"serial": "3100R123456", "url": "https://127.0.0.1:443/api/device/info", "base": "https:443",
+                 "start": "/index.html", "candidates": [("3100R123456", "/api/device/info")],
+                 "fetched": [("/index.html", "HTTP 200, 99 chars, 3 refs")], "note": ""}
+        oshv, fw, _ = await self._run_with_sources(rec, {"dumpAttributes": "true"}, ricoh_web=self.NO_ID,
+                                                   explore=found)
+        self.assertEqual(self.explore_calls, [("127.0.0.1", "/index.html", (1500, 15000))])
+        self.assertNotIn("serial_number", oshv[0].attrs)  # diagnostics only, even with useRicohWeb off or on
+        last = fw.warnings[-1]
+        self.assertIn("[part %d/%d]\nRICOH EXPLORE (https:443, start /index.html): Machine ID candidates: "
+                      "3100R123456 at /api/device/info\nfetched: /index.html HTTP 200" % (
+                          len(fw.warnings), len(fw.warnings)), last)
+        oshv, fw, _ = await self._run_with_sources(rec, {"dumpAttributes": "true", "useRicohWeb": "true"},
+                                                   ricoh_web=self.NO_ID, explore=found)
+        self.assertNotIn("serial_number", oshv[0].attrs)
+
+    async def test_explorer_only_in_dump_mode_and_only_without_a_machine_id(self):
+        await self._run_with_sources(self._ricoh(), {"useRicohWeb": "true"}, ricoh_web=self.NO_ID)
+        self.assertEqual(self.explore_calls, [])
+        await self._run_with_sources(self._ricoh(), {"dumpAttributes": "true"})  # guest pages had the ID
+        self.assertEqual(self.explore_calls, [])
+        canon = printer_by_ipp.build_record("127.0.0.1", 631, "ipp", "/ipp/print", "2.0", {
+            "printer-make-and-model": ["Canon D1600 Series"], "printer-device-id": ["MFG:Canon;MDL:D1600;"]})
+        await self._run_with_sources(canon, {"dumpAttributes": "true"}, ricoh_web=self.NO_ID)
+        self.assertEqual(self.explore_calls, [])
+        await self._run_with_sources(self._ricoh(), {"dumpAttributes": "true"}, ricoh_web=self.NO_ID)
+        self.assertEqual(self.explore_calls, [("127.0.0.1", "/index.html", (1500, 15000))])  # no printer-more-info
+
+    async def test_explorer_failure_never_drops_the_printer(self):
+        oshv, fw, _ = await self._run_with_sources(self._ricoh(), {"dumpAttributes": "true"},
+                                                   ricoh_web=self.NO_ID, explore=ZeroDivisionError("boom"))
+        self.assertEqual(oshv[0].ci_type, "netprinter")
+        self.assertIn("\nRICOH EXPLORE (-, start -): note: Ricoh web explore query failed: boom", fw.warnings[-1])
 
     async def test_hp_uuid_serial_only_used_when_enabled(self):
         rec = printer_by_ipp.build_record("10.0.0.5", 631, "ipp", "/ipp/print", "2.0", {
@@ -769,6 +872,109 @@ class RicohWebParsingTests(unittest.TestCase):
         self.assertIn(b"Host: 10.0.0.7:8080\r\n", printer_by_ipp.build_http_get("10.0.0.7", 8080, "/"))
 
 
+class RicohExploreTests(unittest.TestCase):
+    IP = "10.0.0.7"
+
+    def _transport(self, site=EXPLORE_SITE, port=443, tls=True, http_redirect=True):
+        answers = {(port, tls, p): _http_response("200 OK", body) for p, body in site.items()}
+        if http_redirect:
+            answers[(80, False, "/index.html")] = _http_response(
+                "301 Moved Permanently", headers=[("Location", "https://%s/index.html" % self.IP)])
+        return ScriptedTransport(answers)
+
+    def test_finds_machine_id_in_data_a_script_loads(self):
+        t = self._transport()
+        info = printer_by_ipp.ricoh_web_explore(self.IP, t)
+        self.assertEqual((info["serial"], info["url"], info["base"], info["note"]),
+                         ("3100R123456", "https://10.0.0.7:443/api/device/info", "https:443", ""))
+        asked = [p for _port, _tls, p in t.requests]
+        self.assertEqual(t.requests[:2], [(80, False, "/index.html"), (443, True, "/index.html")])
+        # likely device-info names first; script paths resolve against the page that loads the script
+        self.assertEqual(asked[2:], ["/status.html", "/js/app.js", "/help/about.html", "/api/device/info",
+                                     "/lang/en.json"])
+        for path in EXPLORE_NEVER_ASKED:
+            self.assertNotIn(path, asked)
+        skipped = dict(info["skipped"])
+        self.assertEqual((skipped["/cgi-bin/reboot.cgi"], skipped["/api/settings/save"],
+                          skipped["/cgi-bin/login.cgi"], skipped["/js/jquery-3.5.1.min.js"],
+                          skipped["/api/xyz/abc"]),
+                         ("unsafe name", "unsafe name", "form target", "library", "not a read name"))
+        self.assertNotIn("/img/logo.png", skipped)  # images and styles aren't even listed
+        self.assertIn(("/lang/en.json", '{"machineId":"Machine ID","serialNo":"--------"}'), info["hits"])
+        summary = printer_by_ipp.format_explore_summary(info)
+        self.assertTrue(summary.startswith(
+            "RICOH EXPLORE (https:443, start /index.html): Machine ID candidates: 3100R123456 at /api/device/info\n"
+            "label hits: "), summary)
+        self.assertIn('fetched: http:80/index.html redirects to https://10.0.0.7/index.html; /index.html HTTP 200, ',
+                      summary)
+        self.assertIn('title "Web Image Monitor", text: Web Image Monitor Status x Ricoh About, 9 refs', summary)
+        self.assertIn('/api/device/info HTTP 200, 44 chars, content: {"model":"M 320F","machineId":"3100R123456"}',
+                      summary)
+        self.assertIn("\nstart page HTML: <!DOCTYPE html><html><head><title>", summary)
+        self.assertIn("\nnot fetched: /js/jquery-3.5.1.min.js (library); ", summary)
+
+    def test_request_budget_and_depth(self):
+        t = self._transport()
+        info = printer_by_ipp.ricoh_web_explore(self.IP, t, max_fetches=2)
+        self.assertEqual([p for _port, _tls, p in t.requests], ["/index.html", "/index.html", "/status.html"])
+        self.assertEqual(dict(info["skipped"])["/js/app.js"], "budget")
+        self.assertEqual((info["serial"], info["note"]), ("", "no Machine ID found"))
+        t = self._transport()
+        info = printer_by_ipp.ricoh_web_explore(self.IP, t, max_depth=1)
+        self.assertEqual(dict(info["skipped"])["/api/device/info"], "depth")
+        self.assertNotIn("/api/device/info", [p for _port, _tls, p in t.requests])
+
+    def test_root_when_there_is_no_start_page_and_machine_id_in_html(self):
+        page = "<html><body><table><tr><td>Machine ID</td><td>:</td><td>3100R654321</td></tr></table></body></html>"
+        t = ScriptedTransport({(80, False, "/"): _http_response("200 OK", page)})
+        info = printer_by_ipp.ricoh_web_explore(self.IP, t, bases=[("http", 80)])
+        self.assertEqual((info["serial"], info["url"]), ("3100R654321", "http://10.0.0.7:80/"))
+        self.assertEqual(info["fetched"][0], ("/index.html", "HTTP 404"))
+
+    def test_redirect_to_a_login_page_is_not_followed(self):
+        t = ScriptedTransport({(80, False, "/index.html"): _http_response(
+            "302 Found", headers=[("Location", "http://10.0.0.7/login.html?next=/index.html")])})
+        info = printer_by_ipp.ricoh_web_explore(self.IP, t, bases=[("http", 80)])
+        self.assertEqual(t.requests, [(80, False, "/index.html")])
+        self.assertEqual(info["skipped"], [("/login.html?next=/index.html", "unsafe name")])
+        self.assertEqual(info["note"], "no page answered (see fetched)")
+
+    def test_web_server_not_reachable(self):
+        t = ScriptedTransport({(80, False, "/index.html"): OSError("refused"),
+                               (443, True, "/index.html"): OSError("timed out")})
+        info = printer_by_ipp.ricoh_web_explore(self.IP, t)
+        self.assertEqual((info["base"], info["note"]), ("", "web server not reachable"))
+        self.assertIn("note: web server not reachable", printer_by_ipp.format_explore_summary(info))
+
+    def test_resolve_ref(self):
+        r = printer_by_ipp.resolve_ref
+        self.assertEqual(r("js/app.js", "/web/", self.IP), "/web/js/app.js")
+        self.assertEqual(r("../a/./b.cgi?x=1&amp;y=2#top", "/web/guest/", self.IP), "/web/a/b.cgi?x=1&y=2")
+        self.assertEqual(r("https://10.0.0.7:443/index.html", "/", self.IP), "/index.html")
+        self.assertEqual(r("//10.0.0.7/x/", "/", self.IP), "/x/")
+        self.assertEqual(r("\\/api\\/info", "/", self.IP), "/api/info")
+        for other in ("http://www.ricoh.com/", "https://DETLABRICOH.local/faxlog", "javascript:void(0)", "#top",
+                      "mailto:a@b.c", "ftp://10.0.0.7/x", ""):
+            self.assertIsNone(r(other, "/", self.IP), other)
+
+    def test_unsafe_ref(self):
+        for path in ("/cgi-bin/reboot.cgi", "/api/settings/save", "/jobs/list", "/printList.cgi", "/testprint",
+                     "/status.cgi?mode=set", "/doReset", "/login.html", "/web/admin/index.html", "/setTime.cgi",
+                     "/web/guest/en/websys/webArch/authForm.cgi"):
+            self.assertTrue(printer_by_ipp.unsafe_ref(path), path)
+        for path in ("/printerStatus.html", "/machineInformation.html", "/assets/index-4f2a.js", "/address.html",
+                     "/model.json", "/api/device/info", "/web/guest/en/websys/status/configuration.cgi"):
+            self.assertFalse(printer_by_ipp.unsafe_ref(path), path)
+
+    def test_more_info_path_and_split_text(self):
+        self.assertEqual(printer_by_ipp.more_info_path("http://170.191.7.220:80/index.html"), "/index.html")
+        self.assertEqual(printer_by_ipp.more_info_path("https://printer.local"), "/")
+        self.assertEqual(printer_by_ipp.more_info_path(""), "/index.html")
+        self.assertEqual(printer_by_ipp.split_text("a" * 5 + "\n" + "b" * 5, size=8), ["aaaaa", "bbbbb"])
+        self.assertEqual(printer_by_ipp.split_text("c" * 10, size=4), ["cccc", "cccc", "cc"])
+        self.assertEqual(printer_by_ipp.split_text(""), [])
+
+
 @unittest.skipUnless(JYTHON_JAR and JAVA, "set JYTHON_JAR to a jython-standalone 2.7 jar")
 class JythonTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_ricoh_web_over_java_http(self):
@@ -781,6 +987,22 @@ class JythonTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proc.returncode, 0, err.decode())
         got = json.loads(out.decode().strip().splitlines()[-1])
         self.assertEqual((got["serial"], got["note"]), ("W393P800123", ""))
+
+    async def test_ricoh_explore_over_java_http_with_a_large_script(self):
+        site = dict(EXPLORE_SITE)
+        site["/js/app.js"] = "var pad='%s';\n%s" % ("x" * 400000, site["/js/app.js"])  # SPA bundles are big
+        async with FakeWebSite(site) as web:
+            proc = await asyncio.create_subprocess_exec(
+                JAVA, "-jar", JYTHON_JAR, os.path.join(UCMDB_DIR, "jython_probe.py"),
+                "127.0.0.1", "--ricoh-explore", str(web.port),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            out, err = await asyncio.wait_for(proc.communicate(), 180)
+        self.assertEqual(proc.returncode, 0, err.decode())
+        got = json.loads(out.decode().strip().splitlines()[-1])
+        self.assertEqual((got["serial"], got["base"]), ("3100R123456", "http:%d" % web.port))
+        self.assertIn(["/js/app.js", "HTTP 200, %d chars, 6 refs" % len(site["/js/app.js"])], got["fetched"])
+        for path in EXPLORE_NEVER_ASKED:
+            self.assertNotIn(path, web.requests)
 
     async def test_wsd_over_java_udp_and_http(self):
         async with FakeWsdDevice() as dev:

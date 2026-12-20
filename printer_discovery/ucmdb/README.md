@@ -215,6 +215,19 @@ else. Notes:
 - With `dumpAttributes=true`, the `RICOH WEB:` line shows what each page
   returned, including a short piece of its text when there is no Machine ID,
   so the page list can be adjusted for other firmware.
+- Newer small models (e.g. the **M 320F**) don't have these pages (HTTP 404)
+  and have their own web UI. Their IPP `printer-more-info` points at it
+  (`http://<ip>/index.html`). For those, the dump adds `RICOH EXPLORE` parts:
+  the job reads that start page and, breadth first, the pages, scripts and
+  status/info data they reference (at most 14 requests, two links deep), and
+  lists Machine ID candidates, where the Machine ID / serial label appears,
+  what each request returned and what it left alone. It only sends GET
+  requests to the printer itself, and never requests form targets, images,
+  styles, script libraries or anything whose name suggests a change (reset,
+  save, set, login, print, job...). This runs only with
+  `dumpAttributes=true` and never sets the serial number; once the dump
+  shows where a model keeps its Machine ID, that page can be added to the
+  list above.
 
 ## MAC address from printer-uuid
 
