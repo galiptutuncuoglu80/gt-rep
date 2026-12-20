@@ -76,6 +76,8 @@ differently, the step is the same.
    | `connectTimeoutMs` | `1500` | TCP connect timeout |
    | `timeoutMs` | `5000` | per-request timeout |
    | `reportServiceEndpoint` | `true` | `false` reports no tcp/631 endpoint CI |
+   | `dumpAttributes` | `false` | `true` also asks each printer for **all** its IPP attributes and shows them as job warnings (diagnostics, see below) |
+   | `useHpUuidSerial` | `false` | `true` takes the serial number from an HP `printer-uuid` when the device ID has none (see below) |
 
 4. **Adapter Configuration** tab: during the pilot, set **Create communication
    logs** to *Always* (or *On failure*), so you can see each run from the UI.
@@ -129,6 +131,36 @@ adjust the script.
   Package Manager → Export** on the `PrinterDiscoveryIPP` package and deploy
   that zip on the target. UCMDB builds the package in the right format for
   your version.
+
+## Finding serial numbers (diagnostics)
+
+The job takes the serial number from the `SN:` field of the printer's IEEE 1284
+device ID. Many vendors leave it out, so `serial_number` can stay empty. Two
+other credential-free sources are built in, both off by default:
+
+**`dumpAttributes=true`**: after a printer is found, the job sends a second
+IPP request for *all* attributes and reports them as job **warnings**, which
+you can read in Discovery Control Panel without probe access. Capability and
+media lists are left out. Attributes whose name suggests a serial number
+(`serial`, `sn`, `device-id`, `uuid`) come first. Each warning starts with
+`IPP dump <ip> (<model>) device-id serial=..., HP uuid serial candidate=...`.
+Long dumps are split into `[part n/m]` warnings. The dump never changes the
+CI that is reported, and if the second request fails you only get a warning
+saying so.
+
+Use it only on a handful of printers per vendor (add their IPs as manual
+trigger CIs), then turn it off again: it produces several warnings per
+printer.
+
+**`useHpUuidSerial=true`**: HP printers commonly build `printer-uuid` from the
+serial number as ASCII hex, followed by the MAC address. For example,
+`urn:uuid:564e4333-4a31-3036-3838-a0b3cc010203` decodes to `VNC3J10688`. With
+this parameter on, an HP printer whose device ID has no serial gets the
+decoded value. Only 10-character values with both letters and digits are
+accepted, and only for HP. **Before switching it on, compare the
+`HP uuid serial candidate` in a few dumps with the serial number on the
+devices' labels.** A wrong serial number is worse than none, because UCMDB
+may use it to match CIs.
 
 ## Warnings you may see
 

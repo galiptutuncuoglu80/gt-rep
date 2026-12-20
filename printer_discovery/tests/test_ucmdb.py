@@ -179,6 +179,47 @@ class DiscoveryMainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fw.warnings), 1)
         self.assertIn("auth required", fw.warnings[0])
 
+    async def test_dump_attributes_reports_warnings_without_changing_ci(self):
+        fp, server, port = await _start("ok")
+        fw = FakeFramework("127.0.0.1", {"ippPort": str(port), "dumpAttributes": "true"})
+        async with server:
+            oshv = await asyncio.to_thread(printer_by_ipp.DiscoveryMain, fw)
+        self.assertEqual(oshv[0].attrs["serial_number"], "PHBXX12345")
+        self.assertTrue(fw.warnings)
+        self.assertIn("IPP dump 127.0.0.1 (HP LaserJet MFP M428fdw)", fw.warnings[0])
+        self.assertIn("HP uuid serial candidate=VNC3J10688", fw.warnings[0])
+        self.assertIn("printer-device-id = MFG:HP", fw.warnings[0])
+        self.assertIn("[part 1/", fw.warnings[0])
+        self.assertEqual(fp.paths[-1], "/ipp")  # dump reuses the path that answered
+
+    async def _run_with_record(self, record, params):
+        orig = printer_by_ipp.probe_host
+        printer_by_ipp.probe_host = lambda *a, **k: (dict(record), {}, [631], "")
+        try:
+            fw = FakeFramework(record["ip"], params)
+            return printer_by_ipp.DiscoveryMain(fw), fw
+        finally:
+            printer_by_ipp.probe_host = orig
+
+    async def test_hp_uuid_serial_only_used_when_enabled(self):
+        rec = printer_by_ipp.build_record("10.0.0.5", 631, "ipp", "/ipp/print", "2.0", {
+            "printer-make-and-model": ["HP Color LaserJet Pro M454dw"],
+            "printer-device-id": ["MFG:HP;MDL:Color LaserJet Pro M454dw;"],
+            "printer-uuid": ["urn:uuid:564e4238-5431-3038-3533-a0d3c1123456"],
+        })
+        oshv, _ = await self._run_with_record(rec, {})
+        self.assertNotIn("serial_number", oshv[0].attrs)
+        oshv, _ = await self._run_with_record(rec, {"useHpUuidSerial": "true"})
+        self.assertEqual(oshv[0].attrs["serial_number"], "VNB8T10853")
+
+    async def test_hp_uuid_serial_ignored_for_other_vendors(self):
+        rec = printer_by_ipp.build_record("10.0.0.6", 631, "ipp", "/ipp/print", "2.0", {
+            "printer-make-and-model": ["Canon iR-ADV C5535"],
+            "printer-uuid": ["urn:uuid:564e4238-5431-3038-3533-a0d3c1123456"],
+        })
+        oshv, _ = await self._run_with_record(rec, {"useHpUuidSerial": "true"})
+        self.assertNotIn("serial_number", oshv[0].attrs)
+
     def test_closed_port_is_silent(self):
         fw = FakeFramework("127.0.0.1", {"ippPort": "1"})
         oshv = printer_by_ipp.DiscoveryMain(fw)
@@ -214,3 +255,43 @@ class RecordTests(unittest.TestCase):
         self.assertIn(b"\x00", req)
         _, _, attrs = printer_by_ipp.parse_response(req)
         self.assertEqual(attrs["printer-uri"], ["ipp://1.2.3.4:631/ipp"])
+
+
+class SerialHelperTests(unittest.TestCase):
+    def test_hp_uuid_decodes_to_serial(self):
+        self.assertEqual(printer_by_ipp.serial_from_hp_uuid(
+            "urn:uuid:564e4333-4a31-3036-3838-a0b3cc010203"), "VNC3J10688")
+        self.assertEqual(printer_by_ipp.serial_from_hp_uuid(
+            "564E4238-5431-3038-3533-A0D3C1123456"), "VNB8T10853")
+
+    def test_random_uuids_are_rejected(self):
+        for u in ("urn:uuid:c355b72b-4ac5-3dd8-6d53-b3d267d44d7b",  # CUPS-style random
+                  "urn:uuid:31323334-3536-3738-3930-a0b3cc010203",  # "1234567890": no letters
+                  "urn:uuid:00000000-0000-0000-0000-000000000000",
+                  "not-a-uuid", "", None):
+            self.assertEqual(printer_by_ipp.serial_from_hp_uuid(u), "", u)
+
+    def test_dump_skips_capabilities_and_puts_serial_hints_first(self):
+        attrs = {
+            "printer-name": ["Finance"],
+            "media-supported": ["iso_a4_210x297mm"] * 50,
+            "printer-resolution-supported": ["600x600dpi"],
+            "printer-device-id": ["MFG:Canon;MDL:iR-ADV;"],
+            "com.canon-serial-number": ["XYZ12345"],
+            "printer-location": ["x" * 500],
+        }
+        chunks = printer_by_ipp.format_attribute_dump(attrs, max_value_len=50)
+        self.assertEqual(len(chunks), 1)
+        lines = chunks[0].splitlines()
+        self.assertEqual(lines[0], "com.canon-serial-number = XYZ12345")
+        self.assertIn("printer-device-id = MFG:Canon;MDL:iR-ADV;", lines[:2])
+        self.assertNotIn("media-supported", chunks[0])
+        self.assertIn("printer-location = " + "x" * 50 + "...", lines)
+        self.assertEqual(lines[-1], "(2 capability/media attributes not shown)")
+
+    def test_dump_splits_into_chunks(self):
+        attrs = {"attr-%03d" % i: ["v" * 100] for i in range(100)}
+        chunks = printer_by_ipp.format_attribute_dump(attrs, chunk_len=1000)
+        self.assertGreater(len(chunks), 5)
+        self.assertTrue(all(len(c) <= 1000 for c in chunks))
+        self.assertEqual(sum(len(c.splitlines()) for c in chunks), 100)

@@ -23,6 +23,12 @@ Adapter parameters (all optional):
   timeoutMs          default 5000
   printerCiType      CI type for the printer node (default netprinter)
   reportServiceEndpoint  'false' to skip the tcp/631 service endpoint CI
+  dumpAttributes     'true' to also ask the printer for ALL its IPP attributes
+                     and show them as job warnings (diagnostics, for finding
+                     where a vendor exposes its serial number); default false
+  useHpUuidSerial    'true' to take the serial number from an HP printer-uuid
+                     when the device ID has none (see serial_from_hp_uuid);
+                     default false until verified against device labels
 """
 import struct
 
@@ -381,6 +387,83 @@ def probe_host(ip, transport, port=631, use_tls=False, paths=None):
     return None, None, open_ports, note
 
 
+# ---------------------------------------------------------------------------
+# Serial number helpers and diagnostics (pure Python 2/3)
+# ---------------------------------------------------------------------------
+
+def serial_from_hp_uuid(uuid):
+    """
+    HP printers commonly build printer-uuid from the serial number as ASCII
+    hex followed by the MAC address, e.g.
+    urn:uuid:564e4333-4a31-3036-3838-a0b3cc010203 -> 'VNC3J10688'.
+    Returns '' unless the first 10 bytes decode to a plausible serial.
+    """
+    hexpart = (uuid or '').lower().replace('urn:uuid:', '').replace('-', '')
+    if len(hexpart) != 32:
+        return ''
+    try:
+        raw = bytearray([int(hexpart[i:i + 2], 16) for i in range(0, 20, 2)])
+    except ValueError:
+        return ''
+    text = bytes(raw).decode('latin-1')
+    allowed = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    if not all(c in allowed for c in text):
+        return ''
+    if not any(c.isdigit() for c in text) or not any(c.isalpha() for c in text):
+        return ''
+    return text
+
+
+def is_hp(record):
+    text = ('%s %s' % (record.get('manufacturer', ''), record.get('make_model', ''))).upper()
+    return text.startswith('HP') or ' HP ' in text or 'HEWLETT' in text
+
+
+def fetch_all_attributes(ip, transport, port, scheme, path):
+    """Second request asking for every attribute ('all'). Returns {name: [values]}."""
+    uri = '%s://%s:%d%s' % (scheme, ip, port, path)
+    req = build_http_request(ip, port, path, build_get_printer_attributes(uri, 2, ['all']))
+    body = parse_http_response(transport.exchange(ip, port, scheme == 'ipps', req))
+    return parse_response(body)[2]
+
+
+# Capability lists ('-supported', media tables...) are long and never hold a
+# serial number, so the dump leaves them out.
+_DUMP_SKIP_SUFFIXES = ('-supported', '-default', '-ready', '-database', '-col', '-icons')
+_DUMP_SKIP_PREFIXES = ('media', 'operations', 'document-format', 'job-', 'attributes-')
+_SERIAL_HINTS = ('serial', 'sn', 'device-id', 'uuid', 'identif')
+
+
+def format_attribute_dump(attrs, max_value_len=200, chunk_len=3000):
+    """
+    Turns {name: [values]} into a few text chunks small enough for job warnings.
+    Attributes whose name hints at a serial number come first.
+    """
+    names = [n for n in sorted(attrs)
+             if not n.endswith(_DUMP_SKIP_SUFFIXES) and not n.startswith(_DUMP_SKIP_PREFIXES)]
+    hinted = [n for n in names if any(h in n.lower() for h in _SERIAL_HINTS)]
+    rest = [n for n in names if n not in hinted]
+    lines = []
+    for n in hinted + rest:
+        text = ', '.join(['%s' % v for v in attrs[n]])
+        if len(text) > max_value_len:
+            text = text[:max_value_len] + '...'
+        lines.append('%s = %s' % (n, text))
+    skipped = len(attrs) - len(names)
+    if skipped:
+        lines.append('(%d capability/media attributes not shown)' % skipped)
+    chunks = []
+    current = ''
+    for line in lines:
+        if current and len(current) + len(line) + 1 > chunk_len:
+            chunks.append(current)
+            current = ''
+        current = current + '\n' + line if current else line
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 class JavaTransport:
     """Java socket transport used on the probe (Jython)."""
 
@@ -538,6 +621,8 @@ def DiscoveryMain(Framework):
                               int(_param(Framework, 'timeoutMs', '5000')))
     ci_type = _param(Framework, 'printerCiType', 'netprinter')
     report_endpoint = _param(Framework, 'reportServiceEndpoint', 'true').lower() != 'false'
+    dump = _param(Framework, 'dumpAttributes', 'false').lower() == 'true'
+    use_hp_uuid_serial = _param(Framework, 'useHpUuidSerial', 'false').lower() == 'true'
 
     try:
         record, _attrs, open_ports, note = probe_host(ip, transport, port, use_tls, DEFAULT_PATHS + extra)
@@ -552,6 +637,26 @@ def DiscoveryMain(Framework):
         if open_ports and ('auth required' in note or 'TLS required' in note or 'print server' in note):
             Framework.reportWarning('%s: %s' % (ip, note))
         return ObjectStateHolderVector()
+
+    hp_uuid_serial = ''
+    if is_hp(record):
+        hp_uuid_serial = serial_from_hp_uuid(record['uuid'])
+        if hp_uuid_serial and not record['serial'] and use_hp_uuid_serial:
+            record['serial'] = hp_uuid_serial
+
+    if dump:
+        # Diagnostics only: shown as job warnings so they can be read from the UI.
+        # A failure here never affects the printer CI that is reported.
+        header = 'IPP dump %s (%s) device-id serial=%s, HP uuid serial candidate=%s' % (
+            ip, record['make_model'] or '?', record['serial'] or '-', hp_uuid_serial or '-')
+        try:
+            all_attrs = fetch_all_attributes(ip, transport, record['port'], record['scheme'], record['path'])
+            chunks = format_attribute_dump(all_attrs)
+        except Exception as e:
+            logger.debugException('IPP attribute dump failed for %s' % ip)
+            chunks = ['request for all attributes failed: %s' % e]
+        for i, chunk in enumerate(chunks):
+            Framework.reportWarning('%s [part %d/%d]\n%s' % (header, i + 1, len(chunks), chunk))
 
     logger.info('IPP printer at %s: %s (sn=%s, location=%s)'
                 % (ip, record['make_model'], record['serial'] or '-', record['location']))
