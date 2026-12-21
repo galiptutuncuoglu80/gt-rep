@@ -219,7 +219,10 @@ Like IPP, this is read-only and needs no credentials. Notes:
   dump always does this and shows it as `asked directly (no WS-Discovery
   answer)`; only with this parameter on does the serial number found there
   go into the CI. A Canon D1600 (firmware 11.03) that doesn't answer the
-  probe gave the same serial number here and in eSCL (below).
+  probe gave the same serial number here and in eSCL (below). Two Canon
+  imageFORCE 1440P printers (no scanner, Main Controller 02.02) that don't
+  answer the probe had a serial number only here: the device ID and eSCL
+  gave none.
 
 Check the `WSD:` lines with `dumpAttributes=true` on a few printers per
 vendor first, and compare `SerialNumber` with the device labels. Some devices
