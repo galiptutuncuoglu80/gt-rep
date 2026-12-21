@@ -218,7 +218,8 @@ Like IPP, this is read-only and needs no credentials. Notes:
   their answers, with the IPP `printer-uuid` and then the URL as target. The
   dump always does this and shows it as `asked directly (no WS-Discovery
   answer)`; only with this parameter on does the serial number found there
-  go into the CI.
+  go into the CI. A Canon D1600 (firmware 11.03) that doesn't answer the
+  probe gave the same serial number here and in eSCL (below).
 
 Check the `WSD:` lines with `dumpAttributes=true` on a few printers per
 vendor first, and compare `SerialNumber` with the device labels. Some devices
